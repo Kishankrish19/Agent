@@ -10,6 +10,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from mcp.server import MCPServer
@@ -22,6 +23,8 @@ DEFAULT_ALLOWED = (
     "pytest",
     "python -m unittest",
     "python -m py_compile",
+    "python3 -m unittest",
+    "python3 -m py_compile",
     "ruff",
     "npm test",
     "npm run build",
@@ -71,17 +74,32 @@ def _tail_cap(text: str) -> str:
     return "...[truncated head]\n" + text[-MAX_OUTPUT_CHARS:]
 
 
+def _resolve_executable(argv: list[str]) -> list[str]:
+    if not argv:
+        return argv
+    cmd = argv[0]
+    if cmd == "python":
+        return [sys.executable, *argv[1:]]
+    if cmd == "python3" and shutil.which("python3") is None:
+        return [sys.executable, *argv[1:]]
+    venv_bin = Path(sys.executable).parent / cmd
+    if shutil.which(cmd) is None and venv_bin.exists():
+        return [str(venv_bin), *argv[1:]]
+    return argv
+
+
 def _execute(cwd: Path, argv: list[str], timeout_sec: int) -> dict:
     timeout = min(max(5, int(timeout_sec)), 300)
+    resolved_argv = _resolve_executable(argv)
     env = {
         **os.environ,
         "MAKEFLAGS": "-j1",
         "OMP_NUM_THREADS": "1",
         "PYTHONUNBUFFERED": "1",
     }
-    full_argv = argv
+    full_argv = resolved_argv
     if os.name == "posix" and shutil.which("nice"):
-        full_argv = ["nice", "-n", "10", *argv]
+        full_argv = ["nice", "-n", "10", *resolved_argv]
     try:
         proc = subprocess.run(
             full_argv,

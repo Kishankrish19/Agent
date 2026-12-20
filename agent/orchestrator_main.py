@@ -217,16 +217,24 @@ async def run_worker() -> None:
         log.warning("Orphan recovery check failed: %s", type(exc).__name__)
 
     log.info("agent-orchestrator started (poll=%.1fs)", settings.orchestrator_poll_sec)
-    active_task_id: str | None = None
-    active_coro: asyncio.Task | None = None
-    try:
+
+    async def _heartbeat_loop() -> None:
         while not stop_event.is_set():
             if hot_state is not None:
                 try:
                     await hot_state.client.set(HEARTBEAT_KEY, str(int(time.time())), ex=HEARTBEAT_TTL_SEC)
                 except Exception as exc:
                     log.warning("Heartbeat update failed: %s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                pass
 
+    hb_task = asyncio.create_task(_heartbeat_loop()) if hot_state is not None else None
+    active_task_id: str | None = None
+    active_coro: asyncio.Task | None = None
+    try:
+        while not stop_event.is_set():
             try:
                 task = await store.claim_next_task()
                 if task is not None:
@@ -287,6 +295,12 @@ async def run_worker() -> None:
                 pass
     finally:
         log.info("agent-orchestrator shutting down")
+        if hb_task is not None:
+            hb_task.cancel()
+            try:
+                await hb_task
+            except (asyncio.CancelledError, Exception):
+                pass
         await hub.stop()
         await llm.close()
         await cp_pool.close()

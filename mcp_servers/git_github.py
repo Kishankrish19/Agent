@@ -50,7 +50,7 @@ def _root() -> Path:
     return root
 
 
-def _repo_dir(repo: str, *, require_git: bool = True) -> Path:
+def _repo_dir(repo: str, *, require_git: bool = True, create: bool = False) -> Path:
     root = _root()
     name = (repo or "").strip()
     if not name or name in (".", "..") or "/" in name or "\\" in name:
@@ -59,7 +59,10 @@ def _repo_dir(repo: str, *, require_git: bool = True) -> Path:
     if not target.is_relative_to(root) or target == root:
         raise ToolError("Access denied: repo escapes WORKSPACES_ROOT")
     if not target.exists():
-        raise ToolError(f"Repository directory not found: {name}")
+        if create:
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            raise ToolError(f"Repository directory not found: {name}")
     if require_git and not (target / ".git").exists():
         raise ToolError(f"Git repository not found: {name}")
     return target
@@ -144,7 +147,7 @@ def init_repo(repo: str, default_branch: str = "main") -> str:
     """Initialize a local git repo inside WORKSPACES_ROOT/<repo> with a safe .gitignore."""
     if not BRANCH_RE.fullmatch(default_branch) or ".." in default_branch:
         raise ToolError("Invalid branch name")
-    cwd = _repo_dir(repo, require_git=False)
+    cwd = _repo_dir(repo, require_git=False, create=True)
     gitignore = cwd / ".gitignore"
     if not gitignore.exists():
         gitignore.write_text(".env\n.env.*\n*.key\n*.pem\n*.db\n__pycache__/\nnode_modules/\n.venv/\n", encoding="utf-8")

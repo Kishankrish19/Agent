@@ -72,7 +72,7 @@ class LLM:
         model_code: str = "auto:smart",
         model_review: str = "auto:smart",
         model_reliable: str = "auto:reliable",
-        timeout: float = 120.0,
+        timeout: float = 35.0,
         voice_timeout: float = 8.0,
         retries_per_tier: int = 1,
         backoff_base_sec: float = 0.5,
@@ -219,10 +219,6 @@ class LLM:
                         )
                     except httpx.TimeoutException as exc:
                         last_error = f"freellmapi timed out ({type(exc).__name__})"
-                        if not is_voice and attempt < self._retries_per_tier:
-                            total_retries += 1
-                            await asyncio.sleep(self._backoff_delay(attempt, None, cap_sec))
-                            continue
                         break
                     except httpx.HTTPError as exc:
                         last_error = f"Cannot reach freellmapi ({type(exc).__name__})"

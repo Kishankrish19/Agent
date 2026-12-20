@@ -272,8 +272,9 @@ async def test_live_hierarchy_and_pgvector() -> None:
         # Test dedupe guard, update_task_details in-place, and resume clearing blocker_reason
         dup_tid = await store.create_task(
             user_id=uid, title="Create single HTML calculator file", repo_path="html-calc",
-            owner_role="ceo", stage="intake", blocker_reason="old error",
+            owner_role="ceo", stage="intake",
         )
+        await store.update_task_status(dup_tid, "blocked", blocker_reason="old error")
         sim = await store.find_recent_similar_task(uid, "html-calc", "Build HTML calculator file")
         ok("find_recent_similar_task detects duplicate by slug", sim is not None and sim["id"] == dup_tid, str(sim))
         sim_title = await store.find_recent_similar_task(uid, "other-slug", "Single HTML calculator file")

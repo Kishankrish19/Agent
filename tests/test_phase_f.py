@@ -268,6 +268,45 @@ async def test_live_hierarchy_and_pgvector() -> None:
         await store.resolve_escalation(eid, decision="approved", resolution="Yes, static is preferred.", user_id=uid)
         escs = await store.list_escalations(uid, task_id=tid)
         ok("escalation ticket persisted & resolved", len(escs) == 1 and escs[0]["decision"] == "approved", str(escs))
+
+        # Test dedupe guard, update_task_details in-place, and resume clearing blocker_reason
+        dup_tid = await store.create_task(
+            user_id=uid, title="Create single HTML calculator file", repo_path="html-calc",
+            owner_role="ceo", stage="intake", blocker_reason="old error",
+        )
+        sim = await store.find_recent_similar_task(uid, "html-calc", "Build HTML calculator file")
+        ok("find_recent_similar_task detects duplicate by slug", sim is not None and sim["id"] == dup_tid, str(sim))
+        sim_title = await store.find_recent_similar_task(uid, "other-slug", "Single HTML calculator file")
+        ok("find_recent_similar_task detects duplicate by title overlap", sim_title is not None and sim_title["id"] == dup_tid, str(sim_title))
+        upd = await store.update_task_details(
+            uid, dup_tid, title="Single HTML Indian calendar", repo_path="indian-cal",
+            instructions="Keep it simple in one file", status="queued",
+        )
+        ok("update_task_details modifies in place and clears blocker", upd is not None and upd["title"] == "Single HTML Indian calendar" and not upd["blocker_reason"] and (upd["meta_json"] or {}).get("boss_instructions") == "Keep it simple in one file", str(upd))
+        await store.update_task_status(dup_tid, "blocked", blocker_reason="hit cap")
+        await store.update_task_status(dup_tid, "queued", user_id=uid)
+        resumed = await store.get_task(uid, dup_tid)
+        ok("update_task_status(queued) clears stale blocker_reason", not resumed["blocker_reason"], str(resumed["blocker_reason"]))
+
+        # Test ROLE_MAX_TOOL_CALLS cap forces architect handoff & blocked emits callback
+        from agent.graph.workers import ROLE_MAX_TOOL_CALLS, make_worker_node
+        ok("architect tool cap <= 3", ROLE_MAX_TOOL_CALLS["architect"] <= 3)
+
+        class _FakeRedis:
+            def __init__(self):
+                self.callbacks = []
+            async def set(self, *a, **kw):
+                return True
+        class _FakeHot:
+            def __init__(self):
+                self.client = _FakeRedis()
+                self.enqueued = []
+            async def enqueue_callback(self, payload):
+                self.enqueued.append(payload)
+        fhot = _FakeHot()
+        wnode = make_worker_node(GraphDeps(settings, store, hub, llm, mem, fhot), "architect")
+        blk = await wnode({"session_id": sid, "user_id": uid, "active_task_id": dup_tid, "step_count": 99, "max_steps": 10})
+        ok("max_steps emits Boss blocker callback", blk["next_role"] == "blocked" and len(fhot.enqueued) == 1 and fhot.enqueued[0]["reason"] == "blocker", str(fhot.enqueued))
     finally:
         if cp_pool is not None:
             await cp_pool.close()

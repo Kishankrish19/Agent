@@ -54,6 +54,13 @@ ROLE_PROMPTS: dict[str, str] = {
     ),
 }
 
+ROLE_MAX_TOOL_CALLS: dict[str, int] = {
+    "architect": 3,
+    "coder": 16,
+    "devops_deployer": 6,
+    "qa_reviewer": 6,
+}
+
 # Least-privilege MCP tool allowlists per role (enforces IT-team separation of duties).
 ROLE_TOOL_ALLOWLIST: dict[str, dict[str, list[str]]] = {
     "voice_concierge": {},
@@ -283,11 +290,21 @@ def make_worker_node(deps, role: str):
         approved_ids = list(state.get("approved_call_ids") or [])
 
         if step > max_steps:
+            msg_blk = "Stopped: reached maximum orchestration steps."
+            if task_id and hasattr(deps.store, "update_task_status"):
+                await deps.store.update_task_status(
+                    task_id, "blocked", owner_role=role, stage="blocked", blocker_reason=msg_blk
+                )
+            await emit_callback_with_dedupe(
+                deps, user_id=user_id, task_id=task_id, reason="blocker", urgency="high",
+                summary=f"Task paused in {role}: {msg_blk}",
+            )
             return {
                 "step_count": step,
                 "active_role": role,
                 "next_role": "blocked",
-                "final_reply": "Stopped: reached maximum orchestration steps.",
+                "stage": "blocked",
+                "final_reply": msg_blk,
             }
 
         # 1. Execute at most ONE unanswered tool call per step (replay-safe across interrupts).
@@ -458,6 +475,8 @@ def make_worker_node(deps, role: str):
                 return {"step_count": step, "active_role": role, "next_role": role, "messages": messages}
 
             clipped = text[:MAX_TOOL_RESULT_CHARS] or ("Error" if is_error else "Done")
+            role_calls = dict(state.get("role_tool_calls") or {})
+            role_calls[role] = int(role_calls.get(role, 0)) + 1
             evidence = dict(state.get("evidence") or {})
             if not is_error:
                 try:
@@ -496,20 +515,49 @@ def make_worker_node(deps, role: str):
                 "approved_call_ids": approved_ids,
                 "pending_action": None,
                 "evidence": evidence,
+                "role_tool_calls": role_calls,
                 "events": events,
             }
 
         # 2. No unanswered tool call -> invoke role-scoped LLM once with compact higher->lower brief.
+        role_calls = dict(state.get("role_tool_calls") or {})
+        used_calls = int(role_calls.get(role, 0))
+        max_role_calls = ROLE_MAX_TOOL_CALLS.get(role)
+        repo_slug = (state.get("repo_slug") or state.get("project_key") or "").strip()
+        repo_exists = False
+        if repo_slug and repo_slug != "global":
+            try:
+                ws_root = deps.settings.workspaces_root.resolve()
+                repo_exists = (ws_root / repo_slug).resolve().is_dir()
+            except Exception:
+                repo_exists = False
+
         sys_parts = [ROLE_PROMPTS[role]]
+        if state.get("boss_instructions"):
+            sys_parts.append(f"Boss instructions (highest priority): {state['boss_instructions']}")
         if state.get("requirement_brief"):
             sys_parts.append(f"Requirement brief:\n{state['requirement_brief']}")
         elif state.get("task_goal"):
             sys_parts.append(f"Current task goal: {state['task_goal']}")
-        if state.get("repo_slug"):
-            sys_parts.append(f"Target workspace repo slug: {state['repo_slug']}")
+        if repo_slug and repo_slug != "global":
+            sys_parts.append(f"Target workspace repo slug: {repo_slug} (exists={repo_exists})")
+            if role == "architect" and not repo_exists:
+                sys_parts.append(
+                    "This is a brand-new project and the folder does not exist yet. "
+                    "Do NOT call fs.list_dir or git.git_status to look for it — output your concise technical spec and acceptance criteria directly right now."
+                )
         if state.get("memory_context"):
             sys_parts.append(state["memory_context"])
-        tools = _tools_for_role(deps.hub, role)
+        if max_role_calls is not None and used_calls >= max_role_calls:
+            sys_parts.append(
+                f"You have reached your tool budget ({used_calls}/{max_role_calls}). "
+                "Do not call more tools — write your concise handoff summary right now."
+            )
+            tools = []
+        elif role == "architect" and not repo_exists:
+            tools = []
+        else:
+            tools = _tools_for_role(deps.hub, role)
         max_tokens = 220 if role == "voice_concierge" else 1400
 
         # Final safety clamp so prompt + history never breaches context floor.

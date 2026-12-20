@@ -1143,6 +1143,11 @@ class PostgresStore(BaseStore):
         if blocker_reason is not None:
             sets.append("blocker_reason = %s")
             params.append(blocker_reason)
+        elif status == "queued":
+            sets.append("blocker_reason = NULL")
+        if branch is not None:
+            sets.append("branch = %s")
+            params.append(branch)
         if branch is not None:
             sets.append("branch = %s")
             params.append(branch)
@@ -1160,6 +1165,77 @@ class PostgresStore(BaseStore):
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE {where}", params)
+
+    async def update_task_details(
+        self,
+        user_id: str,
+        task_id: str,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        repo_path: str | None = None,
+        instructions: str | None = None,
+        status: str | None = None,
+        reset_to_intake: bool = False,
+    ) -> dict[str, Any] | None:
+        """Update an existing parent task in place (prevents duplicate task creation)."""
+        from psycopg.types.json import Jsonb
+
+        sets = ["updated_at = NOW()"]
+        params: list[Any] = []
+        if title is not None and title.strip():
+            sets.append("title = %s")
+            params.append(title.strip()[:240])
+        if description is not None and description.strip():
+            sets.append("description = %s")
+            params.append(description.strip()[:8000])
+        if repo_path is not None and repo_path.strip():
+            sets.append("repo_path = %s")
+            params.append(repo_path.strip()[:64])
+        if instructions is not None and instructions.strip():
+            sets.append("meta_json = COALESCE(meta_json, '{}'::jsonb) || %s::jsonb")
+            params.append(Jsonb({"boss_instructions": instructions.strip()[:1200]}))
+        if status is not None:
+            sets.append("status = %s")
+            params.append(status)
+            if status == "queued":
+                sets.append("blocker_reason = NULL")
+        if reset_to_intake:
+            sets.append("owner_role = 'ceo'")
+            sets.append("stage = 'intake'")
+            sets.append("blocker_reason = NULL")
+        params.extend([task_id, user_id])
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"UPDATE tasks SET {', '.join(sets)} WHERE id = %s AND user_id = %s RETURNING id",
+                    params,
+                )
+                row = await cur.fetchone()
+        if not row:
+            return None
+        return await self.get_task(user_id, task_id)
+
+    async def find_recent_similar_task(
+        self, user_id: str, slug: str, title: str, *, exclude_statuses: tuple[str, ...] = ("cancelled", "done")
+    ) -> dict[str, Any] | None:
+        """Find an active parent task with matching slug or high title word overlap."""
+        import re as _re
+
+        stop = {"a", "an", "the", "create", "build", "make", "file", "app", "application", "for", "with", "and", "to", "in", "of"}
+        want = {w for w in _re.findall(r"[a-z0-9]+", (title or "").lower()) if w not in stop and len(w) > 1}
+        active = await self.list_tasks(user_id, parent_only=True, limit=25)
+        for t in active:
+            if t["status"] in exclude_statuses:
+                continue
+            if slug and (t.get("repo_path") or "").lower() == slug.lower():
+                return t
+            have = {w for w in _re.findall(r"[a-z0-9]+", (t.get("title") or "").lower()) if w not in stop and len(w) > 1}
+            if want and have:
+                overlap = len(want & have) / max(1, min(len(want), len(have)))
+                if overlap >= 0.75:
+                    return t
+        return None
 
     # --- Phase F: work reports, escalation tickets, previews, call history ---
     async def add_work_report(

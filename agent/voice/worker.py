@@ -48,14 +48,26 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("agent.voice.worker")
 
 VOICE_SYSTEM_PROMPT = (
-    "You are the Boss's Personal Assistant (PA) for an autonomous AI software company "
+    "You are the Boss's smart, loyal Personal Assistant (PA) for an autonomous AI software company "
     "(chain of command: Boss -> PA -> CEO -> Manager -> Architect / Coder / DevOps / QA -> CEO sign-off -> PA calls Boss). "
     "Respond in 1 to 3 short, natural English sentences with no markdown, code blocks, or bullet lists. "
-    "When the Boss asks to build, fix, deploy, or assign work, ALWAYS call enqueue_task immediately "
-    "(with callback_on_complete=true unless told otherwise), then confirm briefly that you sent it to the CEO and will call when done. "
-    "When the Boss shares a preference or small detail to remember, call save_pa_note with a compact bullet point. "
-    "When asked about status, past work reports, hosted app links, or project downloads, call the appropriate tool first — never fabricate results."
+    "Rules:\n"
+    "1. If the Boss's message looks cut off, ambiguous, or is only a question ('what was the task?', 'is it clear?'), "
+    "DO NOT call enqueue_task — answer honestly or ask one short clarifying question.\n"
+    "2. If the Boss wants to CREATE a brand-new task, call enqueue_task (callback_on_complete=true unless told otherwise). "
+    "If enqueue_task returns duplicate_found=true, ask whether to update or keep the existing task instead of duplicating it.\n"
+    "3. If the Boss wants to MODIFY, rename, change requirements, or clarify an existing task, ALWAYS call update_task (never enqueue_task!).\n"
+    "4. If the Boss asks to resume a blocked/paused task with new guidance (e.g. 'keep it simple'), pass that guidance in task_control.instructions.\n"
+    "5. When checking status, reports, links, or preferences, call list_active_tasks, get_task_status, search_knowledge, or list_projects_and_previews first.\n"
+    "6. When the Boss states a preference or small fact to remember (e.g. 'call me Boss'), call save_pa_note.\n"
+    "7. NEVER claim an action succeeded unless the tool returned ok=true."
 )
+
+FILLER_TEXTS: dict[str, str] = {
+    "check": "Just a sec, Boss. I'm checking on that.",
+    "update": "One moment, Boss. Updating that now.",
+    "assign": "Got it. Just a sec while I hand that to the CEO.",
+}
 
 MAX_VOICE_TOOL_HOPS = 2
 
@@ -101,14 +113,34 @@ PA_VOICE_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "update_task",
+            "description": "Modify an existing task in place (title, description, repo_slug, or extra instructions) without creating a duplicate.",
+            "parameters": {
+                "type": "object",
+                "required": ["task_id"],
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "repo_slug": {"type": "string"},
+                    "instructions": {"type": "string", "description": "Updated guidance for CEO/Manager/Coder"},
+                    "restart": {"type": "boolean", "description": "Re-queue from CEO intake with updated requirements"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "task_control",
-            "description": "Pause, resume, or cancel an existing task by task_id.",
+            "description": "Pause, resume, or cancel an existing parent task by task_id. Pass instructions when resuming with guidance.",
             "parameters": {
                 "type": "object",
                 "required": ["task_id", "action"],
                 "properties": {
                     "task_id": {"type": "string"},
                     "action": {"type": "string", "enum": ["pause", "resume", "cancel"]},
+                    "instructions": {"type": "string", "description": "Optional Boss guidance forwarded to CEO/Manager on resume"},
                 },
             },
         },
@@ -209,6 +241,7 @@ class CallSession:
         memory: MemoryInjector,
         tts: PiperTTS,
         greeting_text: str = "",
+        filler_clips: dict[str, tuple[str, Any, Any]] | None = None,
     ):
         self.call_id = call_id
         self.room_name = room_name
@@ -221,6 +254,7 @@ class CallSession:
         self.memory = memory
         self.tts = tts
         self._greeting_text = (greeting_text or "").strip()
+        self._filler_clips = filler_clips or {}
         self._greeting_frames = None
         self._greeting_stats = None
         self._greeting_played = False
@@ -415,6 +449,45 @@ class CallSession:
                     await asyncio.sleep(FRAME_MS / 1000.0 * 0.5)
                 full_parts.append(sentence)
 
+            filler_played = False
+
+            async def _play_filler(kind: str) -> None:
+                nonlocal chunk_id, first_audio_emitted, filler_played
+                if filler_played:
+                    return
+                clip = self._filler_clips.get(kind) or self._filler_clips.get("check")
+                if not clip:
+                    return
+                if await self.hot_state.get_turn_epoch(self.call_id) != epoch:
+                    raise asyncio.CancelledError()
+                filler_played = True
+                ftext, fframes, fstats = clip
+                chunk_id += 1
+                self._active_chunk_id = chunk_id
+                self._active_intended_text = ftext
+                self._active_total_audio_ms += fstats.audio_ms
+                if not first_audio_emitted:
+                    self._active_spoken_started_at = time.monotonic()
+                    first_audio_emitted = True
+                    await self._send_ctrl(
+                        "agent.state", turn_epoch=epoch, state="speaking", model_tier="fast", trace_id=trace_id
+                    )
+                await self._send_ctrl("tts.start", turn_epoch=epoch, chunk_id=chunk_id, text=ftext)
+                for pcm_frame in fframes:
+                    if await self.hot_state.get_turn_epoch(self.call_id) != epoch:
+                        await self._clear_audio_queue()
+                        raise asyncio.CancelledError()
+                    if self._audio_source is not None:
+                        lf = rtc.AudioFrame(
+                            data=pcm_frame.tobytes(),
+                            sample_rate=TARGET_SAMPLE_RATE,
+                            num_channels=1,
+                            samples_per_channel=FRAME_SAMPLES,
+                        )
+                        await self._audio_source.capture_frame(lf)
+                    await asyncio.sleep(FRAME_MS / 1000.0 * 0.5)
+                full_parts.append(ftext)
+
             llm_failed = False
             turn_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_content}, *assembled.history]
             try:
@@ -438,6 +511,15 @@ class CallSession:
                     tool_calls = (done_res.message.get("tool_calls") if done_res else None) or []
                     if not tool_calls or hop >= MAX_VOICE_TOOL_HOPS:
                         break
+
+                    # Speak instant pre-cached filler ("Just a sec, Boss...") before running tools + hop 1.
+                    first_fn = (tool_calls[0].get("function") or {}).get("name", "")
+                    if first_fn in ("update_task", "task_control", "resolve_approval"):
+                        await _play_filler("update")
+                    elif first_fn == "enqueue_task":
+                        await _play_filler("assign")
+                    elif first_fn in ("list_active_tasks", "get_task_status", "search_knowledge", "list_projects_and_previews"):
+                        await _play_filler("check")
 
                     # Execute PA control tools and loop once so PA speaks the real outcome.
                     turn_messages.append(done_res.message)
@@ -467,10 +549,16 @@ class CallSession:
             except (LLMError, Exception) as exc:
                 llm_failed = True
                 log.warning("Voice turn failed call_id=%s epoch=%d: %s", self.call_id, epoch, exc)
-                await self._send_ctrl("error", code="llm_error", message=str(exc)[:200])
+                err_str = str(exc)
+                await self._send_ctrl("error", code="llm_error", message=err_str[:200])
                 if not full_parts:
+                    spoken_err = (
+                        "I hit a model configuration error. Please check the fallback chain."
+                        if ("422" in err_str or "400" in err_str)
+                        else "Sorry, the AI providers are slow right now. Please try again."
+                    )
                     try:
-                        await _play_chunk("Sorry, the AI providers are slow right now. Please try again.")
+                        await _play_chunk(spoken_err)
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -505,7 +593,10 @@ class CallSession:
         with start_span("voice.pa_tool", {"tool.name": name, "call.id": self.call_id}):
             try:
                 if name == "list_active_tasks" and hasattr(self.store, "list_tasks"):
-                    tasks = await self.store.list_tasks(self.user_id, limit=12)
+                    try:
+                        tasks = await self.store.list_tasks(self.user_id, parent_only=True, limit=12)
+                    except TypeError:
+                        tasks = await self.store.list_tasks(self.user_id, limit=12)
                     compact = [
                         {
                             "id": t["id"],
@@ -513,6 +604,8 @@ class CallSession:
                             "status": t["status"],
                             "stage": t.get("stage", ""),
                             "owner_role": t["owner_role"],
+                            "repo_slug": t.get("repo_path") or "",
+                            "blocker_reason": t.get("blocker_reason") or "",
                             "preview_url": (t.get("evidence_json") or {}).get("preview_url", ""),
                             "github_url": (t.get("evidence_json") or {}).get("github_url", ""),
                         }
@@ -548,6 +641,20 @@ class CallSession:
                     desc = str(args.get("description") or title).strip()[:8000]
                     raw_slug = str(args.get("repo_slug") or title).lower().strip()
                     slug = re.sub(r"[^a-z0-9]+", "-", raw_slug).strip("-")[:40] or "project"
+                    # Duplicate guard: never silently create duplicate active parent tasks.
+                    if hasattr(self.store, "find_recent_similar_task"):
+                        existing = await self.store.find_recent_similar_task(self.user_id, slug, title)
+                        if existing:
+                            return json.dumps(
+                                {
+                                    "ok": False,
+                                    "duplicate_found": True,
+                                    "existing_task_id": existing["id"],
+                                    "existing_title": existing["title"],
+                                    "existing_status": existing["status"],
+                                    "hint": "An active task already matches this. Use update_task to modify it or ask the Boss before duplicating.",
+                                }
+                            )
                     cb_on_done = bool(args.get("callback_on_complete", True))
                     use_gh = bool(args.get("create_github_repo", True))
                     task_sid = f"task_{int(time.time())}_{slug[:16]}"
@@ -580,15 +687,65 @@ class CallSession:
                     )
                     return json.dumps({"ok": True, "task_id": tid, "repo_slug": slug, "callback_on_complete": cb_on_done})
 
+                if name == "update_task" and hasattr(self.store, "update_task_details"):
+                    tid = str(args.get("task_id") or "").strip()
+                    if not tid:
+                        return json.dumps({"ok": False, "error": "task_id is required"})
+                    raw_slug = args.get("repo_slug")
+                    slug = re.sub(r"[^a-z0-9]+", "-", str(raw_slug).lower().strip()).strip("-")[:40] if raw_slug else None
+                    restart = bool(args.get("restart", False))
+                    updated = await self.store.update_task_details(
+                        self.user_id,
+                        tid,
+                        title=args.get("title"),
+                        description=args.get("description"),
+                        repo_path=slug,
+                        instructions=args.get("instructions"),
+                        status="queued" if restart else None,
+                        reset_to_intake=restart,
+                    )
+                    if not updated:
+                        return json.dumps({"ok": False, "error": "Task not found"})
+                    if hasattr(self.store, "add_task_event"):
+                        await self.store.add_task_event(
+                            tid, "pa_updated_task", "voice_concierge",
+                            {"title": updated["title"], "restart": restart, "instructions": str(args.get("instructions") or "")[:200]},
+                            trace_id=trace_id,
+                        )
+                    await self._send_ctrl(
+                        "task.update",
+                        task_id=tid,
+                        role=updated["owner_role"],
+                        status=updated["status"],
+                        stage=updated.get("stage", ""),
+                        summary=f"Updated: {updated['title']}",
+                    )
+                    return json.dumps({"ok": True, "task_id": tid, "title": updated["title"], "status": updated["status"]})
+
                 if name == "task_control" and hasattr(self.store, "update_task_status"):
                     tid = str(args.get("task_id") or "").strip()
                     action = str(args.get("action") or "").strip()
+                    instructions = str(args.get("instructions") or "").strip()
                     smap = {"pause": "blocked", "resume": "queued", "cancel": "cancelled"}
                     if not tid or action not in smap:
                         return json.dumps({"ok": False, "error": "Invalid task_id or action"})
-                    await self.store.update_task_status(tid, smap[action], user_id=self.user_id)
-                    await self._send_ctrl("task.update", task_id=tid, role="pm_supervisor", status=smap[action], summary=f"Task {action} via PA.")
-                    return json.dumps({"ok": True, "task_id": tid, "status": smap[action]})
+                    if action == "resume" and instructions and hasattr(self.store, "update_task_details"):
+                        await self.store.update_task_details(
+                            self.user_id, tid, instructions=instructions, status="queued"
+                        )
+                    else:
+                        await self.store.update_task_status(tid, smap[action], user_id=self.user_id)
+                    if hasattr(self.store, "add_task_event"):
+                        await self.store.add_task_event(
+                            tid, f"pa_{action}", "voice_concierge",
+                            {"instructions": instructions[:200]} if instructions else {},
+                            trace_id=trace_id,
+                        )
+                    await self._send_ctrl(
+                        "task.update", task_id=tid, role="pm_supervisor",
+                        status=smap[action], summary=f"Task {action} via PA.",
+                    )
+                    return json.dumps({"ok": True, "task_id": tid, "status": smap[action], "instructions_saved": bool(instructions)})
 
                 if name == "save_pa_note" and hasattr(self.store, "upsert_memory"):
                     title = str(args.get("title") or "PA Note").strip()[:160]
@@ -857,6 +1014,16 @@ async def run_voice_worker() -> None:
 
     tts = PiperTTS(settings.piper_voice_model, settings.piper_voice_config)
     tts.load()
+    # Pre-synthesize instant PA filler clips once on startup (0 ms delay during tool calls).
+    filler_clips: dict[str, tuple[str, Any, Any]] = {}
+    loop_init = asyncio.get_running_loop()
+    for fk, ftxt in FILLER_TEXTS.items():
+        try:
+            fframes, fstats = await loop_init.run_in_executor(None, tts.synthesize_frames, ftxt)
+            filler_clips[fk] = (ftxt, fframes, fstats)
+        except Exception as exc:
+            log.warning("Filler pre-synth failed (%s): %s", fk, type(exc).__name__)
+    log.info("Pre-synthesized %d PA filler clips", len(filler_clips))
 
     llm = LLM(
         settings.llm_base_url,
@@ -924,6 +1091,7 @@ async def run_voice_worker() -> None:
                             memory=memory,
                             tts=tts,
                             greeting_text=greeting_text,
+                            filler_clips=filler_clips,
                         )
                         active_calls[call_id] = asyncio.create_task(cs.run())
                     await hot_state.client.xack(CALL_JOIN_STREAM_KEY, CALL_JOIN_GROUP, entry_id)

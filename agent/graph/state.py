@@ -29,6 +29,8 @@ class CompanyState(TypedDict, total=False):
     ceo_bounces: int
     escalation_rounds: int
     pending_escalation_id: str | None
+    role_tool_calls: dict[str, int]
+    boss_instructions: str
     step_count: int
     max_steps: int
     llm_call_count: int

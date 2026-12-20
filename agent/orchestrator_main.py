@@ -16,6 +16,7 @@ from langgraph.types import Command
 from .config import load_apps, load_settings
 from .embeddings import configure_embeddings
 from .graph import GraphDeps, build_company_graph, open_postgres_checkpointer
+from .graph.supervisor import emit_callback_with_dedupe
 from .hot_state import HotState
 from .hub import ToolHub
 from .llm import LLM
@@ -62,6 +63,14 @@ async def _process_task(graph, store: PostgresStore, hot_state: HotState | None,
             result = await graph.ainvoke(Command(resume=resume_payload), config=config)
         else:
             meta = task.get("meta_json") or {}
+            boss_notes = str(meta.get("boss_instructions") or "").strip()
+            goal_text = f"{task['title']}\n\n{task.get('description') or ''}".strip()
+            if boss_notes:
+                goal_text += f"\n\nBoss instructions: {boss_notes}"
+            # If resuming a previously blocked task (not an HITL interrupt), start a fresh bounded pass
+            # preserving evidence & boss instructions instead of replaying a stuck loop history.
+            if snap and getattr(snap, "values", None) and snap.values.get("next_role") == "blocked":
+                config = {"configurable": {"thread_id": f"{session_id}:r{int(time.time())}"}}
             initial_state = {
                 "session_id": session_id,
                 "user_id": user_id,
@@ -71,9 +80,10 @@ async def _process_task(graph, store: PostgresStore, hot_state: HotState | None,
                 "active_role": task.get("owner_role") or "ceo",
                 "next_role": task.get("owner_role") or "ceo",
                 "stage": task.get("stage") or "intake",
-                "messages": [{"role": "user", "content": f"{task['title']}\n\n{task.get('description') or ''}".strip()}],
+                "messages": [{"role": "user", "content": goal_text}],
                 "active_task_id": task_id,
-                "task_goal": f"{task['title']}\n\n{task.get('description') or ''}".strip(),
+                "task_goal": goal_text,
+                "boss_instructions": boss_notes,
                 "evidence": dict(task.get("evidence_json") or {}),
                 "callback_on_complete": bool(task.get("callback_on_complete", True)),
                 "create_github_repo": bool(meta.get("create_github_repo", True)),
@@ -81,6 +91,7 @@ async def _process_task(graph, store: PostgresStore, hot_state: HotState | None,
                 "qa_bounces": 0,
                 "ceo_bounces": 0,
                 "escalation_rounds": 0,
+                "role_tool_calls": {},
                 "step_count": 0,
                 "llm_call_count": 0,
                 "started_at_ts": time.monotonic(),
@@ -101,19 +112,31 @@ async def _process_task(graph, store: PostgresStore, hot_state: HotState | None,
 
         next_role = result.get("next_role", "done")
         final_status = "blocked" if next_role == "blocked" else "done"
+        final_reply = result.get("final_reply") or ""
         await store.update_task_status(
             task_id,
             final_status,
             owner_role=result.get("active_role", "pm_supervisor"),
-            blocker_reason=result.get("final_reply") if final_status == "blocked" else None,
+            stage="blocked" if final_status == "blocked" else "done",
+            blocker_reason=final_reply if final_status == "blocked" else None,
         )
         await store.add_task_event(
             task_id,
             final_status,
             result.get("active_role", "pm_supervisor"),
-            {"reply": (result.get("final_reply") or "")[:400]},
+            {"reply": final_reply[:400]},
             trace_id=tid,
         )
+        if final_status == "blocked" and hot_state is not None:
+            from types import SimpleNamespace
+            await emit_callback_with_dedupe(
+                SimpleNamespace(hot_state=hot_state),
+                user_id=user_id,
+                task_id=task_id,
+                reason="blocker",
+                urgency="high",
+                summary=(final_reply or f"Task {task['title']} is blocked and needs your input.")[:260],
+            )
         log.info("Task %s finished with status=%s", task_id, final_status)
 
 

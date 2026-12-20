@@ -210,17 +210,21 @@ async def test_live_dispatcher_devices_and_races() -> None:
         t_2 = await store.create_task(user_id=uid, title="Blocker task 2")
         t_3 = await store.create_task(user_id=uid, title="Blocker task 3")
 
+        # Use a future date so the live background callback-dispatcher never steals test rings.
+        day_utc = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+        night_utc = datetime(2027, 1, 1, 23, 30, tzinfo=timezone.utc)
+
         # Quiet hours suppresses normal, allows critical
         qh_res = await disp.process_event(
             {"user_id": uid, "task_id": t_qh, "reason": "task_completed", "urgency": "normal", "summary": "done"},
-            now_utc=_utc(23, 30),
+            now_utc=night_utc,
         )
         ok("quiet hours suppresses overnight normal callback", qh_res["status"] == "suppressed_quiet_hours", str(qh_res))
 
         # Active daytime dispatch triggers UNREGISTERED cleanup
         r_unreg = await disp.process_event(
             {"user_id": uid, "task_id": t_1, "reason": "approval_required", "urgency": "high", "summary": "push"},
-            now_utc=_utc(12, 0),
+            now_utc=day_utc,
         )
         created_calls.append(r_unreg["call_id"])
         ok("UNREGISTERED marks device inactive", len(await store.get_active_fcm_tokens(uid)) == 0)
@@ -229,24 +233,24 @@ async def test_live_dispatcher_devices_and_races() -> None:
         # Dedupe blocks duplicate (task_id, reason)
         r_dup = await disp.process_event(
             {"user_id": uid, "task_id": t_1, "reason": "approval_required", "urgency": "high", "summary": "push again"},
-            now_utc=_utc(12, 1),
+            now_utc=datetime(2027, 1, 1, 12, 1, tzinfo=timezone.utc),
         )
         ok("dedupe blocks repeat callback", r_dup["status"] == "deduped", str(r_dup))
 
         # Rate limit (max 2/hr; t_1 already counted #1, t_2 is #2, t_3 is rate_limited, critical bypasses!)
         r2 = await disp.process_event(
             {"user_id": uid, "task_id": t_2, "reason": "blocker", "urgency": "normal", "summary": "b"},
-            now_utc=_utc(12, 2),
+            now_utc=datetime(2027, 1, 1, 12, 2, tzinfo=timezone.utc),
         )
         created_calls.append(r2["call_id"])
         r3 = await disp.process_event(
             {"user_id": uid, "task_id": t_3, "reason": "blocker", "urgency": "normal", "summary": "b"},
-            now_utc=_utc(12, 3),
+            now_utc=datetime(2027, 1, 1, 12, 3, tzinfo=timezone.utc),
         )
         ok("rate limit suppresses over-quota callback", r3["status"] == "rate_limited", str(r3))
         rcrit = await disp.process_event(
             {"user_id": uid, "task_id": t_3, "reason": "error_critical", "urgency": "critical", "summary": "boom"},
-            now_utc=_utc(23, 30),  # inside overnight quiet hours AND over rate limit!
+            now_utc=night_utc,  # inside overnight quiet hours AND over rate limit!
         )
         created_calls.append(rcrit["call_id"])
         ok("critical bypasses quiet hours and rate limit", rcrit["status"] == "no_devices", str(rcrit))
@@ -262,7 +266,7 @@ async def test_live_dispatcher_devices_and_races() -> None:
         ok("atomic CAS allows exactly 1 winner among 10 racers", sum(outcomes) == 1, str(outcomes))
 
         # 4. Ring timeout reaper reaps expired ringing calls & ignores already-decided race call
-        reaped = await disp.reap_expired_rings(now_ts=time.time() + 600)
+        reaped = await disp.reap_expired_rings(now_ts=datetime(2027, 1, 2, 0, 0, tzinfo=timezone.utc).timestamp())
         ok("reaper timed out unanswered calls (not race winner)", reaped == 2, f"reaped={reaped}")
         ok("reaper deleted timed-out LiveKit rooms", len(deleted_rooms) == 2, str(deleted_rooms))
 
@@ -278,7 +282,7 @@ async def test_live_dispatcher_devices_and_races() -> None:
                 f"cb:dispatch_dedupe:{t_1}:approval_required",
                 f"cb:dispatch_dedupe:{t_2}:blocker",
                 f"cb:dispatch_dedupe:{t_3}:blocker",
-                f"cb:rate:{uid}:{_utc(12, 0).strftime('%Y%m%d%H')}",
+                f"cb:rate:{uid}:2027010112",
             )
         async with store._pool.connection() as conn:
             async with conn.cursor() as cur:

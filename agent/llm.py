@@ -1,5 +1,9 @@
 """The brain: freellmapi's OpenAI-compatible chat endpoint."""
+import time
+
 import httpx
+
+from .observability import start_span
 
 
 class LLMError(Exception):
@@ -25,20 +29,28 @@ class LLM:
         body = {"model": self.model, "messages": messages, "temperature": 0.2}
         if tools:
             body.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
-        try:
-            response = await self._http.post(
-                "chat/completions",
-                json=body,
-                headers={
-                    "X-Session-Id": session_id,  # keeps one chat on one model
-                    "X-FreeLLM-Cache": "off",    # never replay a cached action
-                },
-            )
-        except httpx.HTTPError as exc:
-            raise LLMError(f"Cannot reach freellmapi ({type(exc).__name__}). Is it running?") from exc
-        if response.status_code >= 400:
-            raise LLMError(f"freellmapi returned {response.status_code}: {response.text[:300]}")
-        try:
-            return response.json()["choices"][0]["message"]
-        except (ValueError, KeyError, IndexError) as exc:
-            raise LLMError("freellmapi sent a response without a message") from exc
+        t0 = time.monotonic()
+        with start_span(
+            "freellmapi.chat",
+            {"llm.model": self.model, "llm.tools_count": len(tools), "session.id": session_id},
+        ) as span:
+            try:
+                response = await self._http.post(
+                    "chat/completions",
+                    json=body,
+                    headers={
+                        "X-Session-Id": session_id,  # keeps one chat on one model
+                        "X-FreeLLM-Cache": "off",    # never replay a cached action
+                    },
+                )
+            except httpx.HTTPError as exc:
+                span.set_attribute("llm.duration_ms", int((time.monotonic() - t0) * 1000))
+                raise LLMError(f"Cannot reach freellmapi ({type(exc).__name__}). Is it running?") from exc
+            span.set_attribute("http.status_code", response.status_code)
+            span.set_attribute("llm.duration_ms", int((time.monotonic() - t0) * 1000))
+            if response.status_code >= 400:
+                raise LLMError(f"freellmapi returned {response.status_code}: {response.text[:300]}")
+            try:
+                return response.json()["choices"][0]["message"]
+            except (ValueError, KeyError, IndexError) as exc:
+                raise LLMError("freellmapi sent a response without a message") from exc

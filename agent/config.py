@@ -21,6 +21,14 @@ class Settings:
     db_path: Path
     apps_file: Path
     cors_origins: list[str]
+    storage_backend: str = "sqlite"
+    postgres_dsn: str = ""
+    redis_url: str = ""
+    obs_exporter: str = "none"
+    otel_service_name: str = "agent-hub"
+    otel_retention_days: int = 14
+    langsmith_api_key: str = ""
+    langsmith_project: str = "agent-hub"
     max_llm_calls: int = 12      # per user message, stops runaway loops
     max_direct_tools: int = 25   # above this, tools are loaded app by app
 
@@ -50,6 +58,12 @@ def load_settings() -> Settings:
         keys[key] = user or "me"
     if not keys or not os.environ.get("VAULT_KEY"):
         raise RuntimeError("AGENT_API_KEYS / VAULT_KEY missing. Run: python init_env.py")
+    storage_backend = os.environ.get("STORAGE_BACKEND", "sqlite").strip().lower()
+    if storage_backend not in ("sqlite", "postgres"):
+        raise RuntimeError(f"Unsupported STORAGE_BACKEND={storage_backend!r}; use 'sqlite' or 'postgres'")
+    postgres_dsn = os.environ.get("POSTGRES_DSN", "").strip()
+    if storage_backend == "postgres" and not postgres_dsn:
+        raise RuntimeError("STORAGE_BACKEND=postgres requires POSTGRES_DSN in .env")
     return Settings(
         llm_base_url=os.environ.get("FREELLM_BASE_URL", "http://127.0.0.1:5555/v1"),
         llm_api_key=os.environ.get("FREELLM_API_KEY", ""),
@@ -59,6 +73,14 @@ def load_settings() -> Settings:
         db_path=Path(os.environ.get("DB_PATH", ROOT / "data" / "agent.db")),
         apps_file=Path(os.environ.get("APPS_FILE", ROOT / "apps.yaml")),
         cors_origins=_csv(os.environ.get("CORS_ORIGINS", "")),
+        storage_backend=storage_backend,
+        postgres_dsn=postgres_dsn,
+        redis_url=os.environ.get("REDIS_URL", "").strip(),
+        obs_exporter=os.environ.get("OBS_EXPORTER", "none").strip().lower(),
+        otel_service_name=os.environ.get("OTEL_SERVICE_NAME", "agent-hub").strip(),
+        otel_retention_days=int(os.environ.get("OTEL_RETENTION_DAYS", "14")),
+        langsmith_api_key=os.environ.get("LANGSMITH_API_KEY", "").strip(),
+        langsmith_project=os.environ.get("LANGSMITH_PROJECT", "agent-hub").strip(),
         max_direct_tools=int(os.environ.get("MAX_DIRECT_TOOLS", "25")),
     )
 

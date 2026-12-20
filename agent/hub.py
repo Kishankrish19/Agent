@@ -3,10 +3,12 @@ import asyncio
 import fnmatch
 import logging
 import os
+import time
 
 from mcp import Client, StdioServerParameters
 
 from .config import ROOT, AppConfig
+from .observability import start_span
 
 log = logging.getLogger("agent.hub")
 
@@ -104,19 +106,29 @@ class AppConnection:
 
     async def call(self, tool_name: str, arguments: dict, credentials: dict | None) -> tuple[bool, str]:
         """Run a tool. Returns (is_error, text)."""
-        try:
-            await self.start()
-            meta = {CREDENTIALS_META_KEY: credentials} if credentials else None
-            result = await self._client.call_tool(
-                tool_name, arguments, read_timeout_seconds=TOOL_TIMEOUT_SECONDS, meta=meta
-            )
-        except Exception as exc:
-            log.exception("Tool %s.%s failed", self.config.name, tool_name)
-            await self.stop()  # reconnect next time
-            # Deliberately no automatic retry: the action may already have happened.
-            return True, f"The tool call failed and its outcome is unknown: {type(exc).__name__}"
-        text = "\n".join(block.text for block in result.content if block.type == "text")
-        return bool(result.is_error), text
+        t0 = time.monotonic()
+        with start_span(
+            "mcp.tool_call",
+            {"mcp.app": self.config.name, "mcp.tool": tool_name, "mcp.args": arguments},
+        ) as span:
+            try:
+                await self.start()
+                meta = {CREDENTIALS_META_KEY: credentials} if credentials else None
+                result = await self._client.call_tool(
+                    tool_name, arguments, read_timeout_seconds=TOOL_TIMEOUT_SECONDS, meta=meta
+                )
+            except Exception as exc:
+                span.set_attribute("mcp.ok", False)
+                span.set_attribute("mcp.duration_ms", int((time.monotonic() - t0) * 1000))
+                log.exception("Tool %s.%s failed", self.config.name, tool_name)
+                await self.stop()  # reconnect next time
+                # Deliberately no automatic retry: the action may already have happened.
+                return True, f"The tool call failed and its outcome is unknown: {type(exc).__name__}"
+            text = "\n".join(block.text for block in result.content if block.type == "text")
+            is_error = bool(result.is_error)
+            span.set_attribute("mcp.ok", not is_error)
+            span.set_attribute("mcp.duration_ms", int((time.monotonic() - t0) * 1000))
+            return is_error, text
 
 
 class ToolHub:

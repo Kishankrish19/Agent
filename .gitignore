@@ -1,4 +1,14 @@
 .env
+.env.*
+!.env.example
 data/
 .venv/
 __pycache__/
+*.pyc
+*.pyo
+*.db
+*.db-*
+*.zip
+*.key
+*.pem
+workspaces/

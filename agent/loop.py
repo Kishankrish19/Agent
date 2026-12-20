@@ -1,12 +1,17 @@
 """The agent loop: ask the model, run the tools it picks, pause when a human is needed."""
 import json
+import logging
+import time
 import uuid
 from datetime import date
 
 from .config import Settings
 from .hub import ToolHub
 from .llm import LLM, LLMError
-from .store import Store
+from .observability import current_trace_id
+from .store import BaseStore
+
+log = logging.getLogger("agent.loop")
 
 SYSTEM_PROMPT = """You carry out tasks in the user's own apps by calling tools.
 
@@ -65,7 +70,7 @@ def trim_history(messages: list[dict]) -> list[dict]:
 
 
 class Agent:
-    def __init__(self, settings: Settings, store: Store, hub: ToolHub, llm: LLM):
+    def __init__(self, settings: Settings, store: BaseStore, hub: ToolHub, llm: LLM):
         self.settings, self.store, self.hub, self.llm = settings, store, hub, llm
 
     # --- prompt and tool list -------------------------------------------------
@@ -107,9 +112,9 @@ class Agent:
         while True:
             waiting = unanswered_calls(state["messages"])
             if waiting:
-                async for event in self._execute(user, state, waiting[0]):
+                async for event in self._execute(user, session_id, state, waiting[0]):
                     yield event
-                self.store.save_session(user, session_id, state)
+                await self.store.save_session(user, session_id, state)
                 if state["pending"]:
                     return
                 continue
@@ -119,11 +124,13 @@ class Agent:
                 return
             llm_calls += 1
             messages = [self._system_message(state), *trim_history(state["messages"])]
+            t0 = time.monotonic()
             try:
                 reply = await self.llm.chat(messages, self._tools(state), session_id)
             except LLMError as exc:
                 yield {"type": "error", "message": str(exc)}
                 return
+            latency_ms = int((time.monotonic() - t0) * 1000)
 
             message = {"role": "assistant", "content": reply.get("content")}
             calls = reply.get("tool_calls")
@@ -134,12 +141,25 @@ class Agent:
             else:
                 message["content"] = reply.get("content") or "I could not produce an answer. Please try again."
             state["messages"].append(message)
-            self.store.save_session(user, session_id, state)
+            await self.store.save_session(user, session_id, state)
             if not calls:
+                try:
+                    await self.store.append_message(
+                        session_id=session_id,
+                        user_id=user,
+                        role="assistant",
+                        speaker="agent",
+                        content=message["content"],
+                        model_used=self.llm.model,
+                        latency_ms=latency_ms,
+                        trace_id=current_trace_id(),
+                    )
+                except Exception as exc:
+                    log.warning("Failed to append assistant transcript: %s", type(exc).__name__)
                 yield {"type": "reply", "text": message["content"]}
                 return
 
-    async def _execute(self, user: str, state: dict, call: dict):
+    async def _execute(self, user: str, session_id: str, state: dict, call: dict):
         name = call["function"]["name"]
         try:
             arguments = json.loads(call["function"].get("arguments") or "{}")
@@ -172,17 +192,34 @@ class Agent:
         # 2. Sign-in details: ask the client app, not the model.
         credentials = None
         if conn.config.auth_fields:
-            credentials = self.store.get_credentials(user, app)
+            credentials = await self.store.get_credentials(user, app)
             if credentials is None:
                 yield self._ask_credentials(state, conn)
                 return
 
         yield {"type": "tool_call", "app": app, "tool": tool, "arguments": arguments}
+        t0 = time.monotonic()
         is_error, text = await conn.call(tool, arguments, credentials)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+
+        try:
+            await self.store.log_tool_call(
+                user_id=user,
+                session_id=session_id,
+                app=app,
+                tool=tool,
+                arguments=arguments,
+                ok=not is_error,
+                duration_ms=duration_ms,
+                trace_id=current_trace_id(),
+                error_excerpt=text if is_error else None,
+            )
+        except Exception as exc:
+            log.warning("Failed to write tool_audit_logs: %s", type(exc).__name__)
 
         # 3. Wrong password: forget it and ask again; the call stays queued.
         if is_error and AUTH_FAILED_MARKER in text and conn.config.auth_fields:
-            self.store.delete_credentials(user, app)
+            await self.store.delete_credentials(user, app)
             yield self._ask_credentials(state, conn, "Sign-in failed. Check your details and try again.")
             return
 

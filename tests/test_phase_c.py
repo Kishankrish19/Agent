@@ -393,7 +393,7 @@ async def test_live_langgraph_restart_survival() -> None:
         call_seq["n"] += 1
         sys_txt = body["messages"][0]["content"]
         if "Engineering Manager" in sys_txt:
-            if "coder:" in body["messages"][-1]["content"] or "QA_PASS" in sys_txt:
+            if "coder:" in body["messages"][-1]["content"] or "qa_reviewer:" in body["messages"][-1]["content"]:
                 return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": '{"next":"done","reply":"All done","reason":"finished","callback_urgency":"none"}'}}]})
             return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": '{"next":"coder","reason":"delete old temp file"}'}}]})
         if "Senior Software Engineer" in sys_txt:

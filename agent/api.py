@@ -149,6 +149,11 @@ class MemoryCreateIn(BaseModel):
     pinned: bool = False
 
 
+class CallTokenIn(BaseModel):
+    session_id: str | None = None
+    room_name: str | None = None
+
+
 # --- running the legacy agent ------------------------------------------------
 async def run_agent(
     request: Request,
@@ -567,6 +572,167 @@ async def create_memory(body: MemoryCreateIn, request: Request, user: str = Depe
     return {"id": mid}
 
 
+# --- Phase D endpoints: LiveKit call token, state, hangup, webhook -----------
+def _require_livekit():
+    if not settings.livekit_api_key or not settings.livekit_api_secret:
+        raise HTTPException(503, "LiveKit is not configured")
+
+
+@app.post("/v1/calls/token")
+async def create_call_token(body: CallTokenIn, request: Request, user: str = Depends(current_user)):
+    _require_livekit()
+    import uuid
+    from datetime import timedelta
+
+    from livekit.api import AccessToken, CreateRoomRequest, LiveKitAPI, VideoGrants
+
+    from .voice.protocol import CALL_JOIN_STREAM_KEY
+
+    call_id = f"call_{uuid.uuid4().hex[:16]}"
+    room_name = body.room_name or f"call-{uuid.uuid4().hex[:12]}"
+    session_id = body.session_id or call_id
+
+    if hasattr(request.app.state.store, "load_session"):
+        existing = await request.app.state.store.load_session(user, session_id)
+        if existing is None:
+            await request.app.state.store.save_session(user, session_id, request.app.state.store.empty_state())
+
+    # Create room best-effort (LiveKit also auto-creates on join).
+    try:
+        lk = LiveKitAPI(settings.livekit_url, settings.livekit_api_key, settings.livekit_api_secret)
+        try:
+            await lk.room.create_room(CreateRoomRequest(name=room_name, empty_timeout=120, max_participants=4))
+        finally:
+            await lk.aclose()
+    except Exception as exc:
+        log.warning("LiveKit room pre-create warning: %s", type(exc).__name__)
+
+    token = (
+        AccessToken(settings.livekit_api_key, settings.livekit_api_secret)
+        .with_identity(f"mobile-{user}")
+        .with_name(user)
+        .with_ttl(timedelta(minutes=15))
+        .with_grants(
+            VideoGrants(
+                room_join=True,
+                room=room_name,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+            )
+        )
+        .to_jwt()
+    )
+
+    if request.app.state.hot_state is not None:
+        await request.app.state.hot_state.set_call_state(
+            call_id,
+            {"room": room_name, "user_id": user, "session_id": session_id, "state": "ringing", "turn_epoch": 0},
+        )
+        await request.app.state.hot_state.client.xadd(
+            CALL_JOIN_STREAM_KEY,
+            {"call_id": call_id, "room_name": room_name, "user_id": user, "session_id": session_id},
+            maxlen=500,
+            approximate=True,
+        )
+
+    if hasattr(request.app.state.store, "log_callback"):
+        await request.app.state.store.log_callback(
+            call_id=call_id,
+            user_id=user,
+            direction="inbound",
+            reason="user_call",
+            room_name=room_name,
+            push_channel="none",
+        )
+
+    return {
+        "call_id": call_id,
+        "room": room_name,
+        "session_id": session_id,
+        "url": settings.livekit_public_url,
+        "token": token,
+        "ice_servers": [
+            {"urls": [f"stun:{settings.turn_domain}:3478"]},
+            {"urls": [f"turns:{settings.turn_domain}:5349?transport=tcp"]},
+        ],
+    }
+
+
+@app.get("/v1/calls/{call_id}")
+async def get_call(call_id: str, request: Request, user: str = Depends(current_user)):
+    if request.app.state.hot_state is None:
+        raise HTTPException(503, "Redis hot state unavailable")
+    state = await request.app.state.hot_state.get_call_state(call_id)
+    if not state or state.get("user_id") != user:
+        raise HTTPException(404, "No such call")
+    turns = await request.app.state.hot_state.get_turns(call_id)
+    return {"call_id": call_id, "state": state, "turns": turns}
+
+
+@app.post("/v1/calls/{call_id}/hangup")
+async def hangup_call(call_id: str, request: Request, user: str = Depends(current_user)):
+    _require_livekit()
+    if request.app.state.hot_state is None:
+        raise HTTPException(503, "Redis hot state unavailable")
+    state = await request.app.state.hot_state.get_call_state(call_id)
+    if not state or state.get("user_id") != user:
+        raise HTTPException(404, "No such call")
+    room_name = state.get("room", "")
+    if room_name:
+        from livekit.api import DeleteRoomRequest, LiveKitAPI
+
+        lk = LiveKitAPI(settings.livekit_url, settings.livekit_api_key, settings.livekit_api_secret)
+        try:
+            await lk.room.delete_room(DeleteRoomRequest(room=room_name))
+        except Exception as exc:
+            log.debug("delete_room ignored: %s", type(exc).__name__)
+        finally:
+            await lk.aclose()
+    await request.app.state.hot_state.set_call_state(call_id, {"state": "ended"})
+    return {"call_id": call_id, "status": "ended"}
+
+
+@app.post("/v1/webhooks/livekit")
+async def livekit_webhook(request: Request):
+    _require_livekit()
+    from livekit.api import TokenVerifier, WebhookReceiver
+
+    auth_header = request.headers.get("authorization", "")
+    raw_body = (await request.body()).decode("utf-8")
+    try:
+        receiver = WebhookReceiver(TokenVerifier(settings.livekit_api_key, settings.livekit_api_secret))
+        event = receiver.receive(raw_body, auth_header)
+    except Exception as exc:
+        raise HTTPException(401, f"Invalid LiveKit webhook signature: {type(exc).__name__}")
+
+    ev_name = getattr(event, "event", "")
+    room_name = getattr(getattr(event, "room", None), "name", "")
+    participant_id = getattr(getattr(event, "participant", None), "identity", "")
+    if room_name and hasattr(request.app.state.store, "_pool") and request.app.state.store._pool is not None:
+        try:
+            async with request.app.state.store._pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    if ev_name == "participant_joined" and participant_id.startswith("mobile-"):
+                        await cur.execute(
+                            "UPDATE callback_audit_logs SET answered_at = COALESCE(answered_at, NOW()), outcome = 'answered' WHERE room_name = %s",
+                            (room_name,),
+                        )
+                    elif ev_name == "room_finished":
+                        await cur.execute(
+                            """
+                            UPDATE callback_audit_logs
+                            SET ended_at = COALESCE(ended_at, NOW()),
+                                outcome = CASE WHEN outcome IN ('initiated','answered') THEN 'completed' ELSE outcome END
+                            WHERE room_name = %s
+                            """,
+                            (room_name,),
+                        )
+        except Exception as exc:
+            log.warning("Webhook DB update failed: %s", type(exc).__name__)
+    return {"ok": True, "event": ev_name}
+
+
 @app.get("/health")
 async def health():
     return {"ok": True}
@@ -585,6 +751,19 @@ async def health_ready(request: Request):
             checks["orchestrator"] = bool(await request.app.state.hot_state.client.exists("presence:orchestrator"))
         except Exception:
             checks["orchestrator"] = False
+        if settings.livekit_api_key:
+            try:
+                checks["voice_worker"] = bool(await request.app.state.hot_state.client.exists("presence:voice_worker"))
+            except Exception:
+                checks["voice_worker"] = False
+    if settings.livekit_api_key:
+        lk_url = settings.livekit_url.rstrip("/").replace("ws://", "http://").replace("wss://", "https://") + "/"
+        try:
+            async with httpx.AsyncClient(timeout=3) as client:
+                r = await client.get(lk_url)
+                checks["livekit"] = r.status_code == 200
+        except httpx.HTTPError:
+            checks["livekit"] = False
     ping_url = settings.llm_base_url.rstrip("/").removesuffix("/v1") + "/api/ping"
     try:
         async with httpx.AsyncClient(timeout=3) as client:

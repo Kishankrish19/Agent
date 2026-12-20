@@ -1,0 +1,23 @@
+[Unit]
+Description=Agent Hub LiveKit Voice Worker (Piper ARM64 TTS)
+After=network-online.target docker.service agent-hub.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/agent-hub
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=1
+Environment=ONNXRUNTIME_INTRA_OP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+ExecStart=/home/ubuntu/agent-hub/.venv/bin/python -m agent.voice.worker
+Restart=always
+RestartSec=5
+Nice=-2
+MemoryMax=700M
+CPUQuota=100%
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

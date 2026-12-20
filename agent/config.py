@@ -44,6 +44,14 @@ class Settings:
     max_graph_steps: int = 16
     max_qa_bounces: int = 2
     orchestrator_poll_sec: float = 1.0
+    # Phase D: LiveKit WebRTC, TURN & Piper TTS
+    livekit_url: str = "http://127.0.0.1:7880"
+    livekit_public_url: str = "wss://rtc.agent.flicks.dpdns.org"
+    livekit_api_key: str = ""
+    livekit_api_secret: str = ""
+    turn_domain: str = "turn.agent.flicks.dpdns.org"
+    piper_voice_model: Path = field(default_factory=lambda: ROOT / "data" / "voices" / "en_US-lessac-medium.onnx")
+    piper_voice_config: Path = field(default_factory=lambda: ROOT / "data" / "voices" / "en_US-lessac-medium.onnx.json")
     max_llm_calls: int = 12      # per user message / worker micro-loop
     max_direct_tools: int = 25   # above this, tools are loaded app by app
 
@@ -87,6 +95,12 @@ def load_settings() -> Settings:
     workspaces_root = Path(ws_raw) if ws_raw else (ROOT / "workspaces")
     if not workspaces_root.is_absolute():
         workspaces_root = (ROOT / workspaces_root).resolve()
+
+    def _rel_path(env_key: str, default_rel: str) -> Path:
+        raw = os.environ.get(env_key, "").strip()
+        p = Path(raw) if raw else (ROOT / default_rel)
+        return p if p.is_absolute() else (ROOT / p).resolve()
+
     return Settings(
         llm_base_url=os.environ.get("FREELLM_BASE_URL", "http://127.0.0.1:5555/v1"),
         llm_api_key=os.environ.get("FREELLM_API_KEY", ""),
@@ -118,6 +132,13 @@ def load_settings() -> Settings:
         max_graph_steps=int(os.environ.get("MAX_GRAPH_STEPS", "16")),
         max_qa_bounces=int(os.environ.get("MAX_QA_BOUNCES", "2")),
         orchestrator_poll_sec=float(os.environ.get("ORCHESTRATOR_POLL_SEC", "1.0")),
+        livekit_url=os.environ.get("LIVEKIT_URL", "http://127.0.0.1:7880").strip(),
+        livekit_public_url=os.environ.get("LIVEKIT_PUBLIC_URL", "wss://rtc.agent.flicks.dpdns.org").strip(),
+        livekit_api_key=os.environ.get("LIVEKIT_API_KEY", "").strip(),
+        livekit_api_secret=os.environ.get("LIVEKIT_API_SECRET", "").strip(),
+        turn_domain=os.environ.get("TURN_DOMAIN", "turn.agent.flicks.dpdns.org").strip(),
+        piper_voice_model=_rel_path("PIPER_VOICE_MODEL", "data/voices/en_US-lessac-medium.onnx"),
+        piper_voice_config=_rel_path("PIPER_VOICE_CONFIG", "data/voices/en_US-lessac-medium.onnx.json"),
         max_direct_tools=int(os.environ.get("MAX_DIRECT_TOOLS", "25")),
     )
 

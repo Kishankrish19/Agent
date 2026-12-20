@@ -64,6 +64,30 @@ services:
     cpus: "0.75"
     restart: unless-stopped
 
+  caddy:
+    image: caddy:2-alpine
+    network_mode: host
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    mem_limit: 128m
+    cpus: "0.25"
+    restart: unless-stopped
+
+  livekit:
+    image: livekit/livekit-server:latest
+    command: ["--config", "/etc/livekit.yaml"]
+    network_mode: host
+    volumes:
+      - ./data/livekit.runtime.yaml:/etc/livekit.yaml:ro
+      - caddy-data:/caddy-data:ro
+    mem_limit: 256m
+    cpus: "0.50"
+    restart: unless-stopped
+
 volumes:
   redis-data:
   pg-data:
+  caddy-data:
+  caddy-config:

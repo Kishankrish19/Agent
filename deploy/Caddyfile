@@ -1,0 +1,12 @@
+api.agent.flicks.dpdns.org {
+    reverse_proxy 127.0.0.1:8000
+}
+
+rtc.agent.flicks.dpdns.org {
+    reverse_proxy 127.0.0.1:7880
+}
+
+# Issues & renews the Let's Encrypt TLS certificate mounted by LiveKit embedded TURN (5349/tcp).
+turn.agent.flicks.dpdns.org {
+    respond "TURN endpoint" 200
+}

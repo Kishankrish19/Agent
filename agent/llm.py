@@ -17,6 +17,7 @@ import httpx
 from .observability import start_span
 
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+VOICE_ROLES = frozenset({"voice_concierge", "voice", "dispatch", "router"})
 
 
 class LLMError(Exception):
@@ -72,6 +73,7 @@ class LLM:
         model_review: str = "auto:smart",
         model_reliable: str = "auto:reliable",
         timeout: float = 120.0,
+        voice_timeout: float = 8.0,
         retries_per_tier: int = 1,
         backoff_base_sec: float = 0.5,
     ):
@@ -81,6 +83,8 @@ class LLM:
         self.model_code = model_code
         self.model_review = model_review
         self.model_reliable = model_reliable
+        self._default_timeout = timeout
+        self._voice_timeout = httpx.Timeout(connect=3.0, read=voice_timeout, write=5.0, pool=3.0)
         self._retries_per_tier = max(0, retries_per_tier)
         self._backoff_base = max(0.0, backoff_base_sec)
         self._has_key = bool(api_key.strip())
@@ -109,8 +113,15 @@ class LLM:
             return _dedupe_chain([self.model_smart, self.model_reliable, "auto:balanced"])
         return _dedupe_chain([self.model, self.model_reliable, "auto:balanced"])
 
+    @staticmethod
+    def _is_voice_role(role: str) -> bool:
+        return (role or "").strip().lower() in VOICE_ROLES
+
     def _cap_for_role(self, role: str) -> float:
-        return 4.0 if role in ("voice_concierge", "voice", "dispatch", "router") else 12.0
+        return 4.0 if self._is_voice_role(role) else 12.0
+
+    def _timeout_for_role(self, role: str) -> float | httpx.Timeout:
+        return self._voice_timeout if self._is_voice_role(role) else self._default_timeout
 
     def _headers(self, session_id: str, role: str) -> dict[str, str]:
         scoped = f"{session_id}:{role}" if role else session_id
@@ -172,6 +183,8 @@ class LLM:
         chain = self.fallback_chain_for(role, model_override=model)
         headers = self._headers(session_id, role)
         cap_sec = self._cap_for_role(role)
+        req_timeout = self._timeout_for_role(role)
+        is_voice = self._is_voice_role(role)
         total_retries = 0
         last_error = "unknown error"
 
@@ -198,7 +211,19 @@ class LLM:
                 for attempt in range(self._retries_per_tier + 1):
                     t0 = time.monotonic()
                     try:
-                        response = await self._http.post("chat/completions", json=body, headers=headers)
+                        response = await self._http.post(
+                            "chat/completions",
+                            json=body,
+                            headers=headers,
+                            timeout=req_timeout,
+                        )
+                    except httpx.TimeoutException as exc:
+                        last_error = f"freellmapi timed out ({type(exc).__name__})"
+                        if not is_voice and attempt < self._retries_per_tier:
+                            total_retries += 1
+                            await asyncio.sleep(self._backoff_delay(attempt, None, cap_sec))
+                            continue
+                        break
                     except httpx.HTTPError as exc:
                         last_error = f"Cannot reach freellmapi ({type(exc).__name__})"
                         if attempt < self._retries_per_tier:
@@ -215,6 +240,10 @@ class LLM:
                             delay = self._backoff_delay(attempt, response.headers.get("retry-after"), cap_sec)
                             await asyncio.sleep(delay)
                             continue
+                        break
+
+                    if response.status_code == 404:
+                        last_error = f"freellmapi model not found (404): {chosen_model}"
                         break
 
                     if response.status_code >= 400:
@@ -279,6 +308,8 @@ class LLM:
         chain = self.fallback_chain_for(role, model_override=model)
         headers = self._headers(session_id, role)
         cap_sec = self._cap_for_role(role)
+        req_timeout = self._timeout_for_role(role)
+        is_voice = self._is_voice_role(role)
         total_retries = 0
         last_error = "unknown error"
 
@@ -314,7 +345,13 @@ class LLM:
                     emitted_any = False
 
                     try:
-                        async with self._http.stream("POST", "chat/completions", json=body, headers=headers) as resp:
+                        async with self._http.stream(
+                            "POST",
+                            "chat/completions",
+                            json=body,
+                            headers=headers,
+                            timeout=req_timeout,
+                        ) as resp:
                             span.set_attribute("http.status_code", resp.status_code)
                             if resp.status_code in RETRYABLE_STATUS_CODES:
                                 err_body = (await resp.aread()).decode("utf-8", "replace")[:240]
@@ -324,6 +361,9 @@ class LLM:
                                     delay = self._backoff_delay(attempt, resp.headers.get("retry-after"), cap_sec)
                                     await asyncio.sleep(delay)
                                     continue
+                                break
+                            if resp.status_code == 404:
+                                last_error = f"freellmapi model not found (404): {chosen_model}"
                                 break
                             if resp.status_code >= 400:
                                 err_body = (await resp.aread()).decode("utf-8", "replace")[:300]
@@ -370,6 +410,15 @@ class LLM:
                         span.set_attribute("llm.cancelled", True)
                         span.set_attribute("llm.duration_ms", int((time.monotonic() - t0) * 1000))
                         raise
+                    except httpx.TimeoutException as exc:
+                        last_error = f"freellmapi timed out ({type(exc).__name__})"
+                        if emitted_any:
+                            raise LLMError(f"Stream interrupted mid-response: {last_error}") from exc
+                        if not is_voice and attempt < self._retries_per_tier:
+                            total_retries += 1
+                            await asyncio.sleep(self._backoff_delay(attempt, None, cap_sec))
+                            continue
+                        break
                     except httpx.HTTPError as exc:
                         last_error = f"Cannot reach freellmapi ({type(exc).__name__})"
                         if not emitted_any and attempt < self._retries_per_tier:

@@ -45,6 +45,9 @@ REDACTED = "[REDACTED]"
 
 def _is_secret_key(key: str) -> bool:
     lower = key.lower()
+    # Preserve numeric token-count telemetry (e.g. memory.used_tokens, llm.total_tokens).
+    if lower.endswith(("_tokens", ".tokens", "token_count", "tokens_used")):
+        return False
     return any(part in lower for part in _SECRET_KEY_PARTS)
 
 

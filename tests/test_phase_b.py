@@ -66,6 +66,11 @@ def test_redaction() -> None:
     ok("masks key-based secret", cleaned["Authorization"] == REDACTED, cleaned)
     ok("redacts bytes safely", redact_value(b"abc") == "<bytes:3>")
 
+    tok_cleaned = redact_dict({"memory.used_tokens": 120, "llm.total_tokens": 42, "api_key": "x", "access_token": "y"})
+    ok("preserves memory.used_tokens", tok_cleaned["memory.used_tokens"] == 120, tok_cleaned)
+    ok("preserves llm.total_tokens", tok_cleaned["llm.total_tokens"] == 42, tok_cleaned)
+    ok("still masks api_key and access_token", tok_cleaned["api_key"] == REDACTED and tok_cleaned["access_token"] == REDACTED, tok_cleaned)
+
 
 async def test_sqlite_store() -> None:
     tmp = Path(tempfile.mkdtemp())

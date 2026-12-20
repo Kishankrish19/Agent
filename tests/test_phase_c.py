@@ -149,6 +149,36 @@ async def test_llm_routing_fallback_and_streaming() -> None:
     finally:
         await llm3.close()
 
+    # 4. Voice timeout skips retry on stalled tier and immediately falls back (+ 404 falls back)
+    async def timeout_fallback_handler(req, body, idx):
+        model = body["model"]
+        if model == "mistral-test":
+            raise httpx.ReadTimeout("stalled")
+        if model == "auto:balanced":
+            return httpx.Response(404, text="model not found")
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", "X-Routed-Via": f"ok/{model}"},
+            text='data: {"choices":[{"delta":{"content":"Hi there."}}]}\n\ndata: [DONE]\n\n',
+        )
+
+    gw4 = _MockGateway(timeout_fallback_handler)
+    llm4 = LLM("http://mock/v1", "k", "auto:smart", model_fast="mistral-test", retries_per_tier=2, backoff_base_sec=0.01, voice_timeout=1.5)
+    llm4._http = httpx.AsyncClient(base_url="http://mock/v1/", transport=gw4.transport())
+    try:
+        deltas = []
+        done = None
+        async for ev in llm4.stream_chat([{"role": "user", "content": "hi"}], [], "s4", role="voice_concierge"):
+            if ev["type"] == "delta":
+                deltas.append(ev["text"])
+            elif ev["type"] == "done":
+                done = ev["result"]
+        seen_models = [s["body"]["model"] for s in gw4.seen]
+        ok("voice timeout skips retry and falls back", seen_models == ["mistral-test", "auto:balanced", "auto:reliable"], seen_models)
+        ok("voice fallback produced reply", deltas == ["Hi there."] and done.fallback_tier == 2 and done.retry_count == 0, (deltas, done))
+    finally:
+        await llm4.close()
+
 
 async def test_memory_budget() -> None:
     class FakeStore:

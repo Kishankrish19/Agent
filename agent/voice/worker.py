@@ -18,7 +18,7 @@ from redis.exceptions import ResponseError
 
 from ..config import load_settings
 from ..hot_state import HotState
-from ..llm import LLM
+from ..llm import LLM, LLMError
 from ..memory import MemoryInjector
 from ..observability import current_trace_id, init_observability, shutdown_observability, start_span
 from ..store import PostgresStore
@@ -297,27 +297,42 @@ class CallSession:
                     await asyncio.sleep(FRAME_MS / 1000.0 * 0.5)
                 full_parts.append(sentence)
 
-            async for ev in self.llm.stream_chat(
-                [{"role": "system", "content": sys_content}, *assembled.history],
-                tools=[],
-                session_id=self.session_id,
-                role="voice_concierge",
-                max_tokens=220,
-            ):
-                if ev["type"] == "delta":
-                    for sentence in chunker.push(ev["text"]):
-                        await _play_chunk(sentence)
-                elif ev["type"] == "done":
-                    res = ev["result"]
-                    root_span.set_attribute("llm.routed_via", res.routed_via or res.model_requested)
+            llm_failed = False
+            try:
+                async for ev in self.llm.stream_chat(
+                    [{"role": "system", "content": sys_content}, *assembled.history],
+                    tools=[],
+                    session_id=self.session_id,
+                    role="voice_concierge",
+                    max_tokens=220,
+                ):
+                    if ev["type"] == "delta":
+                        for sentence in chunker.push(ev["text"]):
+                            await _play_chunk(sentence)
+                    elif ev["type"] == "done":
+                        res = ev["result"]
+                        root_span.set_attribute("llm.routed_via", res.routed_via or res.model_requested)
 
-            for sentence in chunker.flush():
-                await _play_chunk(sentence)
+                for sentence in chunker.flush():
+                    await _play_chunk(sentence)
+            except asyncio.CancelledError:
+                raise
+            except (LLMError, Exception) as exc:
+                llm_failed = True
+                log.warning("Voice turn failed call_id=%s epoch=%d: %s", self.call_id, epoch, exc)
+                await self._send_ctrl("error", code="llm_error", message=str(exc)[:200])
+                if not full_parts:
+                    try:
+                        await _play_chunk("Sorry, the AI providers are slow right now. Please try again.")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
 
             full_text = " ".join(full_parts).strip()
             await self._send_ctrl("tts.end", turn_epoch=epoch)
             await self._send_ctrl("agent.state", turn_epoch=epoch, state="listening", model_tier="fast", trace_id=trace_id)
-            if full_text:
+            if full_text and not llm_failed:
                 sess["messages"] = [*msgs, {"role": "assistant", "content": full_text}]
                 await self.store.save_session(self.user_id, self.session_id, sess)
                 await self.hot_state.append_turn(self.call_id, {"role": "assistant", "turn_epoch": epoch, "text": full_text})

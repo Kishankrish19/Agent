@@ -67,24 +67,46 @@ async def _process_task(graph, store: PostgresStore, hot_state: HotState | None,
             goal_text = f"{task['title']}\n\n{task.get('description') or ''}".strip()
             if boss_notes:
                 goal_text += f"\n\nBoss instructions: {boss_notes}"
-            # If resuming a previously blocked task (not an HITL interrupt), start a fresh bounded pass
-            # preserving evidence & boss instructions instead of replaying a stuck loop history.
+            # Restore saved work_order & child subtasks from DB so restarts advance cleanly instead of regressing to CEO.
+            full_task = await store.get_task(user_id, task_id) if hasattr(store, "get_task") else None
+            children = (full_task or {}).get("children") or []
+            child_ids = dict(meta.get("child_task_ids") or {c["owner_role"]: c["id"] for c in children})
+            saved_wo = meta.get("work_order") or {}
+            evidence = dict(task.get("evidence_json") or {})
+            start_role = task.get("owner_role") or "ceo"
+            start_stage = task.get("stage") or "intake"
+            if children:
+                child_status = {c["owner_role"]: c["status"] for c in children}
+                if child_status.get("qa_reviewer") == "done" and evidence.get("qa_verdict"):
+                    start_role, start_stage = "ceo", "ceo_review"
+                elif child_status.get("devops_deployer") == "done" or evidence.get("preview_url"):
+                    start_role, start_stage = "qa_reviewer", "qa"
+                elif child_status.get("coder") == "done":
+                    need_prev = bool(saved_wo.get("needs_preview", evidence.get("needs_preview")))
+                    start_role, start_stage = ("devops_deployer", "deploying") if need_prev else ("qa_reviewer", "qa")
+                elif child_status.get("architect") == "done":
+                    start_role, start_stage = "coder", "coding"
+                else:
+                    start_role, start_stage = "architect", "architecture"
             if snap and getattr(snap, "values", None) and snap.values.get("next_role") == "blocked":
                 config = {"configurable": {"thread_id": f"{session_id}:r{int(time.time())}"}}
             initial_state = {
                 "session_id": session_id,
                 "user_id": user_id,
-                "project_key": task.get("repo_path") or "global",
-                "repo_slug": task.get("repo_path") or "",
+                "project_key": saved_wo.get("repo_slug") or task.get("repo_path") or "global",
+                "repo_slug": saved_wo.get("repo_slug") or task.get("repo_path") or "",
                 "channel": "task_queue",
-                "active_role": task.get("owner_role") or "ceo",
-                "next_role": task.get("owner_role") or "ceo",
-                "stage": task.get("stage") or "intake",
+                "active_role": start_role,
+                "next_role": start_role,
+                "stage": start_stage,
                 "messages": [{"role": "user", "content": goal_text}],
                 "active_task_id": task_id,
                 "task_goal": goal_text,
                 "boss_instructions": boss_notes,
-                "evidence": dict(task.get("evidence_json") or {}),
+                "work_order": saved_wo,
+                "requirement_brief": saved_wo.get("manager_brief", ""),
+                "child_task_ids": child_ids,
+                "evidence": evidence,
                 "callback_on_complete": bool(task.get("callback_on_complete", True)),
                 "create_github_repo": bool(meta.get("create_github_repo", True)),
                 "is_ai_repo": bool(meta.get("is_ai_repo", True)),

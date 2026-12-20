@@ -79,7 +79,8 @@ VOICE_SYSTEM_PROMPT = (
     "5. If the Boss asks to resume a blocked/paused task with new guidance (e.g. 'keep it simple'), pass that guidance in task_control.instructions.\n"
     "6. When checking status, reports, links, or preferences, call list_active_tasks, get_task_status, search_knowledge, or list_projects_and_previews first.\n"
     "7. When the Boss states a preference or small fact to remember (e.g. 'call me Boss'), call save_pa_note.\n"
-    "8. NEVER claim an action succeeded unless the tool returned ok=true."
+    "8. NEVER claim an action succeeded unless the tool returned ok=true.\n"
+    "9. Stay strictly focused on the Boss's company and active tasks; if a speech transcript looks garbled or off-topic mid-call, politely ask them to repeat rather than answering random trivia."
 )
 
 FILLER_TEXTS: dict[str, str] = {
@@ -275,6 +276,9 @@ class CallSession:
         memory: MemoryInjector,
         tts: PiperTTS,
         greeting_text: str = "",
+        call_reason: str = "user_call",
+        call_task_id: str = "",
+        call_summary: str = "",
         filler_clips: dict[str, tuple[str, Any, Any]] | None = None,
     ):
         self.call_id = call_id
@@ -288,6 +292,10 @@ class CallSession:
         self.memory = memory
         self.tts = tts
         self._greeting_text = (greeting_text or "").strip()
+        self._call_reason = (call_reason or "user_call").strip()
+        self._call_task_id = (call_task_id or "").strip()
+        self._call_summary = (call_summary or "").strip()
+        self._greeting_saved = False
         self._filler_clips = filler_clips or {}
         self._greeting_frames = None
         self._greeting_stats = None
@@ -434,6 +442,15 @@ class CallSession:
                 messages=msgs,
             )
             sys_content = VOICE_SYSTEM_PROMPT
+            if self._call_reason and self._call_reason != "user_call":
+                sys_content += (
+                    "\n\nACTIVE OUTBOUND CALL CONTEXT (YOU called the Boss!):\n"
+                    f"- Reason: {self._call_reason}\n"
+                    f"- Task ID: {self._call_task_id or 'none'}\n"
+                    f"- Summary: {self._call_summary or self._greeting_text}\n"
+                    "If the Boss asks 'what is it?', 'why did you call?', or sends a garbled STT transcript, "
+                    "immediately restate this exact reason and offer to check/resume/cancel that task."
+                )
             if assembled.context_text:
                 sys_content += "\n\nShared context:\n" + assembled.context_text
 
@@ -960,6 +977,28 @@ class CallSession:
             self._greeting_frames, self._greeting_stats = await loop.run_in_executor(
                 None, self.tts.synthesize_frames, self._greeting_text
             )
+        # Persist outbound/inbound greeting into session memory so follow-up turns know why PA called.
+        if self._greeting_text and not self._greeting_saved:
+            self._greeting_saved = True
+            try:
+                sess = await self.store.load_session(self.user_id, self.session_id) or self.store.empty_state()
+                msgs = list(sess.get("messages") or [])
+                msgs.append({"role": "assistant", "content": self._greeting_text})
+                sess["messages"] = msgs
+                await self.store.save_session(self.user_id, self.session_id, sess)
+                await self.hot_state.append_turn(self.call_id, {"role": "assistant", "turn_epoch": epoch, "text": self._greeting_text})
+                await self.store.append_message(
+                    session_id=self.session_id,
+                    user_id=self.user_id,
+                    call_id=self.call_id,
+                    turn_epoch=epoch,
+                    role="assistant",
+                    speaker="voice_concierge",
+                    content=self._greeting_text,
+                    trace_id=current_trace_id(),
+                )
+            except Exception as exc:
+                log.warning("Failed to persist greeting message: %s", type(exc).__name__)
         self._active_epoch = epoch
         self._active_chunk_id = 1
         self._active_intended_text = self._greeting_text
@@ -1152,6 +1191,9 @@ async def run_voice_worker() -> None:
                     user_id = fields.get("user_id", "me")
                     session_id = fields.get("session_id") or f"call_{call_id}"
                     greeting_text = fields.get("greeting_text", "")
+                    call_reason = fields.get("reason", "user_call")
+                    call_task_id = fields.get("task_id", "")
+                    call_summary = fields.get("summary", "")
                     if call_id and room_name and call_id not in active_calls:
                         cs = CallSession(
                             call_id=call_id,
@@ -1165,6 +1207,9 @@ async def run_voice_worker() -> None:
                             memory=memory,
                             tts=tts,
                             greeting_text=greeting_text,
+                            call_reason=call_reason,
+                            call_task_id=call_task_id,
+                            call_summary=call_summary,
                             filler_clips=filler_clips,
                         )
                         active_calls[call_id] = asyncio.create_task(cs.run())

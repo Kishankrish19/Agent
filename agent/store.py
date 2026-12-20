@@ -1211,6 +1211,7 @@ class PostgresStore(BaseStore):
         branch: str | None = None,
         stage: str | None = None,
         evidence_patch: dict[str, Any] | None = None,
+        meta_patch: dict[str, Any] | None = None,
     ) -> None:
         from psycopg.types.json import Jsonb
 
@@ -1227,15 +1228,15 @@ class PostgresStore(BaseStore):
         if branch is not None:
             sets.append("branch = %s")
             params.append(branch)
-        if branch is not None:
-            sets.append("branch = %s")
-            params.append(branch)
         if stage is not None:
             sets.append("stage = %s")
             params.append(stage)
         if evidence_patch:
             sets.append("evidence_json = COALESCE(evidence_json, '{}'::jsonb) || %s::jsonb")
             params.append(Jsonb(redact_dict(evidence_patch)))
+        if meta_patch:
+            sets.append("meta_json = COALESCE(meta_json, '{}'::jsonb) || %s::jsonb")
+            params.append(Jsonb(redact_dict(meta_patch)))
         where = "id = %s"
         params.append(task_id)
         if user_id is not None:

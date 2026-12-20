@@ -336,6 +336,59 @@ def test_xml_tool_leak_strip() -> None:
     ok("normal text untouched", _strip_xml_tool_leak("ETA is about 3 minutes.") == "ETA is about 3 minutes.")
 
 
+def test_outbound_greeting_and_entry_router() -> None:
+    from agent.callbacks.dispatcher import _build_greeting, _short_summary
+
+    long_msg = "Task t_ca371a63a9f8e3d2 blocked because " + ("the build step failed repeatedly " * 10)
+    short = _short_summary(long_msg, 160)
+    ok("short summary capped cleanly", len(short) <= 163 and short.endswith("..."), repr(short))
+    g = _build_greeting("blocker", long_msg)
+    ok("blocker greeting concise and states reason", g.startswith("Boss, a task is blocked.") and len(g) <= 200, repr(g))
+
+    try:
+        from agent.graph.builder import _entry_router
+    except ImportError as exc:
+        print(f"SKIP builder _entry_router test ({exc})")
+        return
+    ok("entry router sends voice to concierge", _entry_router({"channel": "voice", "active_role": "coder"}) == "voice_concierge")
+    ok("entry router resumes coder directly", _entry_router({"channel": "task_queue", "active_role": "coder"}) == "coder")
+    ok("entry router resumes ceo directly", _entry_router({"channel": "task_queue", "active_role": "ceo"}) == "ceo")
+    ok("entry router defaults unknown role to pm_supervisor", _entry_router({"channel": "task_queue", "active_role": "invalid"}) == "pm_supervisor")
+
+
+async def test_ceo_review_empty_evidence_guard() -> None:
+    try:
+        from agent.graph.ceo import make_ceo_node
+    except ImportError as exc:
+        print(f"SKIP ceo_review guard test ({exc})")
+        return
+
+    class _NoopSettings:
+        workspaces_root = Path(tempfile.mkdtemp()).resolve()
+
+    class _NoopStore:
+        pass
+
+    class _FailLLM:
+        async def chat_routed(self, *a, **kw):
+            raise AssertionError("LLM must not be called when ceo_review has no evidence")
+
+    class _Deps:
+        settings = _NoopSettings()
+        store = _NoopStore()
+        llm = _FailLLM()
+
+    ceo_node = make_ceo_node(_Deps())
+    out = await ceo_node({
+        "user_id": "me",
+        "session_id": "sess_guard",
+        "stage": "ceo_review",
+        "evidence": {},
+        "step_count": 1,
+    })
+    ok("ceo_review bounces empty evidence to coder", out.get("next_role") == "coder" and out.get("stage") == "coding", str(out))
+
+
 async def main() -> None:
     await test_detached_span_generator_exit()
     test_embeddings_helpers_and_rrf()
@@ -344,6 +397,8 @@ async def main() -> None:
     test_ceo_json_parser()
     test_mcp_git_and_preview_helpers()
     test_xml_tool_leak_strip()
+    test_outbound_greeting_and_entry_router()
+    await test_ceo_review_empty_evidence_guard()
     await test_live_hierarchy_and_pgvector()
     print("\nAll Phase F tests passed.")
 

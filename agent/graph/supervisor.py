@@ -311,10 +311,11 @@ def make_supervisor_node(deps):
             span.set_attribute("orchestrator.next", decision["next"])
             span.set_attribute("llm.routed_via", res.routed_via or res.model_requested)
 
-        # Keep backwards compatibility: if no work_order, allow "done" directly; otherwise route done -> ceo review.
+        # Keep backwards compatibility: if no work_order, allow "done" directly;
+        # if work_order exists, enforce pipeline order (never send CEO empty evidence).
         target = decision["next"]
-        if target == "done" and work_order:
-            target = "ceo"
+        if work_order and target in ("done", "ceo") and not evidence.get("qa_verdict"):
+            target = "coder" if not evidence.get("build_ok") and not evidence.get("preview_url") else "qa_reviewer"
         stage_map = {
             "architect": "architecture",
             "coder": "coding",

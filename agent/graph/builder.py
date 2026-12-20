@@ -47,8 +47,9 @@ ALL_ROLES = ("voice_concierge", "ceo", "pm_supervisor", "architect", "coder", "d
 def _entry_router(state: CompanyState) -> str:
     if state.get("channel") == "voice":
         return "voice_concierge"
-    if state.get("active_role") == "ceo":
-        return "ceo"
+    active = str(state.get("active_role") or "")
+    if active in ALL_ROLES:
+        return active
     return "pm_supervisor"
 
 
@@ -103,7 +104,7 @@ def build_company_graph(deps: GraphDeps, checkpointer=None):
     graph.add_conditional_edges(
         "memory_inject",
         _entry_router,
-        {"voice_concierge": "voice_concierge", "ceo": "ceo", "pm_supervisor": "pm_supervisor"},
+        {r: r for r in ALL_ROLES},
     )
     route_map = {r: r for r in ALL_ROLES}
     route_map[END] = END

@@ -147,6 +147,15 @@ def make_ceo_node(deps):
 
         # --- Mode B: Final Sign-Off Review ---
         if stage == "ceo_review":
+            # Guard: never run final CEO sign-off before coder/QA produced any evidence.
+            if not evidence.get("qa_verdict") and not evidence.get("build_ok") and not evidence.get("preview_url"):
+                return {
+                    "step_count": step,
+                    "active_role": "ceo",
+                    "next_role": "coder",
+                    "stage": "coding",
+                    "handoff_note": "CEO routed back to coder: no implementation/QA evidence exists yet.",
+                }
             with start_span("ceo.review", {"task.id": task_id or ""}):
                 res = await deps.llm.chat_routed(
                     [
@@ -303,6 +312,7 @@ def make_ceo_node(deps):
             await deps.store.update_task_status(
                 task_id, "running", owner_role="pm_supervisor", stage="planning",
                 evidence_patch={"repo_slug": repo_slug, "needs_preview": needs_preview},
+                meta_patch={"work_order": work_order, "child_task_ids": child_ids},
             )
         await record_work_report(
             deps.store, ws_root, user_id=user_id, task_id=task_id,

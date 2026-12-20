@@ -57,15 +57,23 @@ def in_quiet_hours(spec: str, now_utc: datetime | None = None) -> bool:
     return cur >= start or cur < end
 
 
+def _short_summary(summary: str, max_len: int = 160) -> str:
+    clean = " ".join((summary or "").strip().split())
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[:max_len].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or clean[:max_len]) + "..."
+
+
 def _build_greeting(reason: str, summary: str) -> str:
-    clean = (summary or "").strip()
+    clean = _short_summary(summary, 160)
     if reason == "approval_required":
-        return f"Hey, I need your approval before continuing. {clean}" if clean else "Hey, I need your approval before continuing."
+        return f"Boss, I need your approval. {clean}" if clean else "Boss, I need your approval before continuing."
     if reason == "blocker":
-        return f"Quick heads up, a task is blocked. {clean}" if clean else "Quick heads up, a task is blocked and needs your input."
+        return f"Boss, a task is blocked. {clean}" if clean else "Boss, a task is blocked and needs your input."
     if reason == "error_critical":
-        return f"Urgent alert from the agent platform. {clean}" if clean else "Urgent alert: an engineering task hit a critical error."
-    return f"Update from your agent team. {clean}" if clean else "Quick update: your task has finished."
+        return f"Boss, urgent task error. {clean}" if clean else "Boss, an engineering task hit a critical error."
+    return f"Boss, quick update. {clean}" if clean else "Boss, your task has finished."
 
 
 def _title_for(reason: str) -> str:
@@ -241,6 +249,9 @@ class CallbackDispatcher:
                     "user_id": user_id,
                     "session_id": session_id,
                     "greeting_text": greeting,
+                    "reason": reason,
+                    "task_id": task_id or "",
+                    "summary": summary[:280],
                 },
                 maxlen=500,
                 approximate=True,

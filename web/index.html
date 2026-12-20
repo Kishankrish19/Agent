@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Hub</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 640px; margin: 0 auto; padding: 12px 12px 90px; }
+  input, button { font: inherit; padding: 10px; border-radius: 8px; border: 1px solid #8886; }
+  button { cursor: pointer; }
+  .msg { white-space: pre-wrap; padding: 10px 12px; border-radius: 12px; margin: 8px 0; background: #8881; }
+  .me { background: #4c7dff33; margin-left: 15%; }
+  .step { font-size: .8rem; opacity: .65; background: none; padding: 0 12px; }
+  .help { font-size: .8rem; opacity: .7; margin: 4px 0 10px; }
+  .card { border: 1px solid #8886; border-radius: 12px; padding: 12px; margin: 8px 0; }
+  .card input { display: block; box-sizing: border-box; width: 100%; margin: 6px 0; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 8px; padding: 12px;
+         max-width: 640px; margin: 0 auto; background: Canvas; }
+  #text { flex: 1; }
+</style>
+</head>
+<body>
+<h3>Agent Hub</h3>
+<input id="key" type="password" placeholder="Agent API key" style="width:100%;box-sizing:border-box">
+<div id="log"></div>
+<form id="bar"><input id="text" placeholder="What should I do?" autocomplete="off"><button>Send</button></form>
+<script>
+const $ = id => document.getElementById(id);
+let session = null;
+$("key").value = sessionStorage.getItem("agentKey") || "";
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+function add(node) { $("log").append(node); node.scrollIntoView(); return node; }
+
+async function call(path, body) {
+  sessionStorage.setItem("agentKey", $("key").value);
+  const wait = add(el("div", "Working…", "msg step"));
+  try {
+    const res = await fetch(path, { method: "POST", body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + $("key").value } });
+    const data = await res.json();
+    if (!res.ok) return add(el("div", "Error: " + JSON.stringify(data.detail), "msg"));
+    render(data);
+  } catch (e) {
+    add(el("div", "Error: " + e.message, "msg"));
+  } finally { wait.remove(); }
+}
+
+function render(data) {
+  session = data.session_id;
+  for (const s of data.steps)
+    if (s.type === "tool_result") add(el("div", (s.ok ? "✓ " : "✗ ") + s.app + " · " + s.tool, "msg step"));
+  if (data.reply) add(el("div", data.reply, "msg"));
+  const need = data.action_required;
+  if (!need) return;
+
+  const card = add(el("div", "", "card"));
+  const base = "/v1/sessions/" + session;
+  if (need.type === "credentials_required") {
+    card.append(el("div", need.error || "Sign in to " + need.app));
+    if (need.help) card.append(el("div", need.help, "help"));
+    const form = el("form");
+    const inputs = need.fields.map(f => {
+      const input = el("input");
+      input.name = f.name; input.placeholder = f.label || f.name; input.required = true;
+      input.type = f.secret ? "password" : "text";
+      form.append(input);
+      return input;
+    });
+    form.append(el("button", "Sign in"));
+    form.onsubmit = e => {
+      e.preventDefault();
+      card.remove();
+      call(base + "/credentials", { values: Object.fromEntries(inputs.map(i => [i.name, i.value])) });
+    };
+    card.append(form);
+  } else {
+    card.append(el("div", "Allow " + need.app + " · " + need.tool + "? " + JSON.stringify(need.arguments)));
+    for (const [label, approve] of [["Allow", true], ["Cancel", false]]) {
+      const button = el("button", label);
+      button.onclick = () => { card.remove(); call(base + "/approval", { approve }); };
+      card.append(button, " ");
+    }
+  }
+}
+
+$("bar").onsubmit = e => {
+  e.preventDefault();
+  const message = $("text").value.trim();
+  if (!message) return;
+  $("text").value = "";
+  document.querySelectorAll(".card").forEach(c => c.remove());
+  add(el("div", message, "msg me"));
+  call("/v1/chat", { message, session_id: session });
+};
+</script>
+</body>
+</html>

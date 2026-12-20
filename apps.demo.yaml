@@ -1,0 +1,17 @@
+# A password-login demo app, used by tests/test_e2e.py and for trying Agent Hub without real apps.
+# Try it:  APPS_FILE=apps.demo.yaml uvicorn agent.api:app --port 8000
+apps:
+  demo:
+    description: Demo expense app (a pretend app). Manage groups and their members.
+    instructions: |
+      To add a person to a group, find them with search_users, then call add_member with their user_id.
+    server:
+      command: python
+      args: ["mcp_servers/demo_app.py"]
+      env:
+        DEMO_BASE_URL: ${DEMO_BASE_URL:-http://127.0.0.1:8100}
+    auth:
+      fields:
+        - { name: email, label: Email }
+        - { name: password, label: Password, secret: true }
+    confirm: ["delete_*", "remove_*"]

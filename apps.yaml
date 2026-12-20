@@ -1,0 +1,23 @@
+# One block per app. To add a tool: write an MCP server, add a block, restart.
+# No apps are connected yet. To try Agent Hub with a pretend app first:
+#   APPS_FILE=apps.demo.yaml uvicorn agent.api:app --port 8000
+#
+# Template (see README, section 2, for the matching MCP server):
+#
+# apps:
+#   notes:
+#     description: Personal notes.
+#     instructions: |
+#       - Any rules the model should follow for this app.
+#     server:
+#       command: python
+#       args: ["mcp_servers/notes.py"]
+#       env:
+#         NOTES_BASE_URL: ${NOTES_BASE_URL:-https://notes.example.com}
+#     auth:
+#       fields:
+#         - { name: email, label: Email }
+#         - { name: password, label: Password, secret: true }
+#     # Tool names (wildcards allowed) that need a yes from the user before running
+#     confirm: ["delete_*", "remove_*"]
+apps: {}

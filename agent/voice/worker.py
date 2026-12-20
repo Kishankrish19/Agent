@@ -17,6 +17,7 @@ from typing import Any
 from redis.exceptions import ResponseError
 
 from ..config import load_settings
+from ..embeddings import configure_embeddings
 from ..hot_state import HotState
 from ..llm import LLM, LLMError
 from ..memory import MemoryInjector
@@ -47,10 +48,127 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("agent.voice.worker")
 
 VOICE_SYSTEM_PROMPT = (
-    "You are the concise English-only voice assistant for an autonomous AI software company. "
-    "Answer in 1 to 3 short, natural spoken sentences with no markdown, code blocks, or bullet lists. "
-    "Be direct and honest about current task status."
+    "You are the Boss's Personal Assistant (PA) for an autonomous AI software company "
+    "(chain of command: Boss -> PA -> CEO -> Manager -> Architect / Coder / DevOps / QA -> CEO sign-off -> PA calls Boss). "
+    "Respond in 1 to 3 short, natural English sentences with no markdown, code blocks, or bullet lists. "
+    "When the Boss asks to build, fix, deploy, or assign work, ALWAYS call enqueue_task immediately "
+    "(with callback_on_complete=true unless told otherwise), then confirm briefly that you sent it to the CEO and will call when done. "
+    "When the Boss shares a preference or small detail to remember, call save_pa_note with a compact bullet point. "
+    "When asked about status, past work reports, hosted app links, or project downloads, call the appropriate tool first — never fabricate results."
 )
+
+MAX_VOICE_TOOL_HOPS = 2
+
+PA_VOICE_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_active_tasks",
+            "description": "List recent tasks with stage, owner_role, status, preview_url, and github_pr_url.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_task_status",
+            "description": "Get detailed status, subtasks, escalation stage, report summary, and URLs for a task_id.",
+            "parameters": {
+                "type": "object",
+                "required": ["task_id"],
+                "properties": {"task_id": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "enqueue_task",
+            "description": "Assign a new software engineering or deployment task to the CEO and dev team.",
+            "parameters": {
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "title": {"type": "string", "description": "Short task title"},
+                    "description": {"type": "string", "description": "Full requirements from the Boss"},
+                    "repo_slug": {"type": "string", "description": "Lowercase hyphenated folder/repo name, e.g. calculator-app"},
+                    "callback_on_complete": {"type": "boolean", "description": "Ring the Boss back when verified and done"},
+                    "create_github_repo": {"type": "boolean", "description": "Create a private GitHub repo and use PR workflow"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "task_control",
+            "description": "Pause, resume, or cancel an existing task by task_id.",
+            "parameters": {
+                "type": "object",
+                "required": ["task_id", "action"],
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "action": {"type": "string", "enum": ["pause", "resume", "cancel"]},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_pa_note",
+            "description": "Save a small atomic bullet note (preference, decision, or fact) into PA vector memory.",
+            "parameters": {
+                "type": "object",
+                "required": ["title", "content"],
+                "properties": {
+                    "title": {"type": "string"},
+                    "content": {"type": "string", "description": "One concise sentence/point"},
+                    "project_key": {"type": "string"},
+                    "pinned": {"type": "boolean"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_knowledge",
+            "description": "Search past agent work reports, decisions, and PA notes using hybrid RAG.",
+            "parameters": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string"},
+                    "project_key": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_projects_and_previews",
+            "description": "List built projects with live preview URLs, GitHub URLs, and ZIP download paths.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "resolve_approval",
+            "description": "Approve or decline a pending Boss-level approval by approval_id.",
+            "parameters": {
+                "type": "object",
+                "required": ["approval_id", "approve"],
+                "properties": {
+                    "approval_id": {"type": "string"},
+                    "approve": {"type": "boolean"},
+                },
+            },
+        },
+    },
+]
 
 
 def _mint_agent_token(api_key: str, api_secret: str, room_name: str, identity: str = "agent-voice") -> str:
@@ -298,20 +416,49 @@ class CallSession:
                 full_parts.append(sentence)
 
             llm_failed = False
+            turn_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_content}, *assembled.history]
             try:
-                async for ev in self.llm.stream_chat(
-                    [{"role": "system", "content": sys_content}, *assembled.history],
-                    tools=[],
-                    session_id=self.session_id,
-                    role="voice_concierge",
-                    max_tokens=220,
-                ):
-                    if ev["type"] == "delta":
-                        for sentence in chunker.push(ev["text"]):
-                            await _play_chunk(sentence)
-                    elif ev["type"] == "done":
-                        res = ev["result"]
-                        root_span.set_attribute("llm.routed_via", res.routed_via or res.model_requested)
+                for hop in range(MAX_VOICE_TOOL_HOPS + 1):
+                    active_tools = PA_VOICE_TOOLS if hop < MAX_VOICE_TOOL_HOPS else []
+                    done_res = None
+                    async for ev in self.llm.stream_chat(
+                        turn_messages,
+                        tools=active_tools,
+                        session_id=self.session_id,
+                        role="voice_concierge",
+                        max_tokens=220,
+                    ):
+                        if ev["type"] == "delta":
+                            for sentence in chunker.push(ev["text"]):
+                                await _play_chunk(sentence)
+                        elif ev["type"] == "done":
+                            done_res = ev["result"]
+                            root_span.set_attribute("llm.routed_via", done_res.routed_via or done_res.model_requested)
+
+                    tool_calls = (done_res.message.get("tool_calls") if done_res else None) or []
+                    if not tool_calls or hop >= MAX_VOICE_TOOL_HOPS:
+                        break
+
+                    # Execute PA control tools and loop once so PA speaks the real outcome.
+                    turn_messages.append(done_res.message)
+                    for tc in tool_calls[:4]:
+                        fn = tc.get("function") or {}
+                        fname = fn.get("name", "")
+                        try:
+                            fargs = json.loads(fn.get("arguments") or "{}")
+                            if not isinstance(fargs, dict):
+                                fargs = {}
+                        except ValueError:
+                            fargs = {}
+                        result_text = await self._execute_pa_tool(fname, fargs, trace_id=trace_id)
+                        turn_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.get("id") or f"tc_{fname}",
+                                "name": fname,
+                                "content": result_text[:2500],
+                            }
+                        )
 
                 for sentence in chunker.flush():
                     await _play_chunk(sentence)
@@ -350,6 +497,158 @@ class CallSession:
                 except Exception as exc:
                     log.warning("Failed to persist assistant voice transcript: %s", type(exc).__name__)
             self._active_intended_text = ""
+
+    async def _execute_pa_tool(self, name: str, args: dict[str, Any], *, trace_id: str | None = None) -> str:
+        """Execute a PA control tool safely (zero direct filesystem/shell mutations)."""
+        import re
+
+        with start_span("voice.pa_tool", {"tool.name": name, "call.id": self.call_id}):
+            try:
+                if name == "list_active_tasks" and hasattr(self.store, "list_tasks"):
+                    tasks = await self.store.list_tasks(self.user_id, limit=12)
+                    compact = [
+                        {
+                            "id": t["id"],
+                            "title": t["title"],
+                            "status": t["status"],
+                            "stage": t.get("stage", ""),
+                            "owner_role": t["owner_role"],
+                            "preview_url": (t.get("evidence_json") or {}).get("preview_url", ""),
+                            "github_url": (t.get("evidence_json") or {}).get("github_url", ""),
+                        }
+                        for t in tasks
+                    ]
+                    return json.dumps(compact)
+
+                if name == "get_task_status" and hasattr(self.store, "get_task"):
+                    tid = str(args.get("task_id") or "").strip()
+                    task = await self.store.get_task(self.user_id, tid)
+                    if not task:
+                        return json.dumps({"ok": False, "error": "Task not found"})
+                    ev = task.get("events") or []
+                    return json.dumps(
+                        {
+                            "id": task["id"],
+                            "title": task["title"],
+                            "status": task["status"],
+                            "stage": task.get("stage", ""),
+                            "owner_role": task["owner_role"],
+                            "blocker_reason": task.get("blocker_reason") or "",
+                            "evidence": task.get("evidence_json") or {},
+                            "recent_events": [
+                                {"type": e["event_type"], "role": e["actor_role"]} for e in ev[-6:]
+                            ],
+                        }
+                    )
+
+                if name == "enqueue_task" and hasattr(self.store, "create_task"):
+                    title = str(args.get("title") or "").strip()[:240]
+                    if not title:
+                        return json.dumps({"ok": False, "error": "title is required"})
+                    desc = str(args.get("description") or title).strip()[:8000]
+                    raw_slug = str(args.get("repo_slug") or title).lower().strip()
+                    slug = re.sub(r"[^a-z0-9]+", "-", raw_slug).strip("-")[:40] or "project"
+                    cb_on_done = bool(args.get("callback_on_complete", True))
+                    use_gh = bool(args.get("create_github_repo", True))
+                    task_sid = f"task_{int(time.time())}_{slug[:16]}"
+                    if await self.store.load_session(self.user_id, task_sid) is None:
+                        await self.store.save_session(self.user_id, task_sid, self.store.empty_state())
+                    tid = await self.store.create_task(
+                        user_id=self.user_id,
+                        title=title,
+                        description=desc,
+                        session_id=task_sid,
+                        owner_role="ceo",
+                        repo_path=slug,
+                        stage="intake",
+                        callback_on_complete=cb_on_done,
+                        meta_json={"create_github_repo": use_gh, "requested_via": "voice_pa", "call_id": self.call_id},
+                    )
+                    if hasattr(self.store, "add_task_event"):
+                        await self.store.add_task_event(
+                            tid, "pa_assigned_to_ceo", "voice_concierge",
+                            {"title": title, "slug": slug, "callback_on_complete": cb_on_done},
+                            trace_id=trace_id,
+                        )
+                    await self._send_ctrl(
+                        "task.update",
+                        task_id=tid,
+                        role="ceo",
+                        status="queued",
+                        stage="intake",
+                        summary=f"PA assigned to CEO: {title}",
+                    )
+                    return json.dumps({"ok": True, "task_id": tid, "repo_slug": slug, "callback_on_complete": cb_on_done})
+
+                if name == "task_control" and hasattr(self.store, "update_task_status"):
+                    tid = str(args.get("task_id") or "").strip()
+                    action = str(args.get("action") or "").strip()
+                    smap = {"pause": "blocked", "resume": "queued", "cancel": "cancelled"}
+                    if not tid or action not in smap:
+                        return json.dumps({"ok": False, "error": "Invalid task_id or action"})
+                    await self.store.update_task_status(tid, smap[action], user_id=self.user_id)
+                    await self._send_ctrl("task.update", task_id=tid, role="pm_supervisor", status=smap[action], summary=f"Task {action} via PA.")
+                    return json.dumps({"ok": True, "task_id": tid, "status": smap[action]})
+
+                if name == "save_pa_note" and hasattr(self.store, "upsert_memory"):
+                    title = str(args.get("title") or "PA Note").strip()[:160]
+                    content = str(args.get("content") or "").strip()[:1000]
+                    if not content:
+                        return json.dumps({"ok": False, "error": "content is required"})
+                    proj = str(args.get("project_key") or "global").strip()[:80] or "global"
+                    pinned = bool(args.get("pinned", False))
+                    mid = await self.store.upsert_memory(
+                        user_id=self.user_id,
+                        project_key=proj,
+                        kind="pa_note",
+                        title=title,
+                        content=content,
+                        pinned=pinned,
+                    )
+                    return json.dumps({"ok": True, "memory_id": mid})
+
+                if name == "search_knowledge":
+                    q = str(args.get("query") or "").strip()
+                    proj = str(args.get("project_key") or "").strip() or None
+                    hits = []
+                    if hasattr(self.store, "hybrid_search_memories"):
+                        hits = await self.store.hybrid_search_memories(self.user_id, q, project_key=proj, limit=5)
+                    elif hasattr(self.store, "search_memories"):
+                        hits = await self.store.search_memories(self.user_id, q, project_key=proj, limit=5)
+                    compact = [
+                        {"kind": h.get("kind"), "title": h.get("title"), "content": str(h.get("content", ""))[:300]}
+                        for h in hits
+                    ]
+                    return json.dumps(compact)
+
+                if name == "list_projects_and_previews":
+                    previews = await self.store.list_previews(self.user_id) if hasattr(self.store, "list_previews") else []
+                    base = self.settings.api_public_base_url.rstrip("/")
+                    out = [
+                        {
+                            "slug": p["slug"],
+                            "mode": p["mode"],
+                            "status": p["status"],
+                            "preview_url": p.get("public_url") or "",
+                            "zip_url": f"{base}/v1/projects/{p['slug']}/download",
+                        }
+                        for p in previews[:10]
+                    ]
+                    return json.dumps(out)
+
+                if name == "resolve_approval" and hasattr(self.store, "resolve_approval"):
+                    aid = str(args.get("approval_id") or "").strip()
+                    approve = bool(args.get("approve"))
+                    await self.store.resolve_approval(self.user_id, aid, approve, decided_via="webrtc_voice")
+                    ap = await self.store.get_approval(self.user_id, aid)
+                    if ap and ap.get("task_id"):
+                        await self.store.update_task_status(ap["task_id"], "queued", user_id=self.user_id)
+                    return json.dumps({"ok": True, "approval_id": aid, "approved": approve})
+
+                return json.dumps({"ok": False, "error": f"Unknown tool: {name}"})
+            except Exception as exc:
+                log.warning("PA tool %s failed: %s", name, exc)
+                return json.dumps({"ok": False, "error": str(exc)[:200]})
 
     async def handle_data(self, topic: str, payload: bytes) -> None:
         with start_span("webrtc.dc_receive", {"call.id": self.call_id, "dc.topic": topic}):
@@ -545,6 +844,11 @@ async def run_voice_worker() -> None:
         raise SystemExit("agent-voice-worker requires STORAGE_BACKEND=postgres and REDIS_URL")
 
     init_observability(settings, service_name="agent-voice-worker")
+    configure_embeddings(
+        enabled=settings.embeddings_enabled,
+        model_name=settings.embeddings_model,
+        cache_dir=settings.embeddings_cache_dir,
+    )
     store = PostgresStore(settings.postgres_dsn, settings.vault_key, min_size=1, max_size=4)
     await store.start()
     hot_state = HotState(settings.redis_url)

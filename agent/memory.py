@@ -213,7 +213,7 @@ class MemoryInjector:
                 ordered_slices.append(("summary", "### Rolling Conversation Summary\n" + summary))
             if fts_deduped:
                 ordered_slices.append(
-                    ("fts_recall", "### Relevant Past Decisions\n" + "\n".join(f"- [{m['kind']}] {m['title']}: {m['content']}" for m in fts_deduped))
+                    ("fts_recall", "### Relevant Past Reports, Decisions & PA Notes\n" + "\n".join(f"- [{m['kind']}] {m['title']}: {m['content']}" for m in fts_deduped))
                 )
 
             remaining = budget.context_tokens

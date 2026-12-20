@@ -23,12 +23,31 @@ apps:
       args: ["mcp_servers/git_github.py"]
       env:
         WORKSPACES_ROOT: ${WORKSPACES_ROOT:-workspaces}
+        GITHUB_DEFAULT_PRIVATE: ${GITHUB_DEFAULT_PRIVATE:-true}
+        GITHUB_REPO_PREFIX: ${GITHUB_REPO_PREFIX:-ai-}
     auth:
       fields:
         - { name: token, label: GitHub Personal Access Token, secret: true }
-      tools: ["push_branch", "create_pull_request", "merge_pull_request"]
-      help: Used only in MCP _meta headers for push/PR/merge actions; never visible to models.
-    confirm: ["push_*", "delete_*", "create_pull_request", "merge_pull_request"]
+      tools: ["create_github_repo", "push_branch", "create_pull_request", "merge_pull_request", "get_pull_request", "list_pull_requests"]
+      help: Fine-grained PAT stored encrypted in Postgres; passed strictly in MCP _meta headers (never visible to models).
+    confirm: ["push_*", "delete_*", "create_github_repo", "create_pull_request", "merge_pull_request"]
+
+  preview:
+    description: Scoped loopback-only preview host (127.0.0.1:18000-18099 -> HTTPS /apps/{slug}/).
+    instructions: |
+      Prefer deploy_static for HTML/CSS/JS apps (0 MB idle RAM). Always call health_check after deploying.
+    server:
+      command: python
+      args: ["mcp_servers/preview_host.py"]
+      env:
+        WORKSPACES_ROOT: ${WORKSPACES_ROOT:-workspaces}
+        POSTGRES_DSN: ${POSTGRES_DSN:-}
+        PREVIEW_PORT_MIN: ${PREVIEW_PORT_MIN:-18000}
+        PREVIEW_PORT_MAX: ${PREVIEW_PORT_MAX:-18099}
+        MAX_ACTIVE_PREVIEWS: ${MAX_ACTIVE_PREVIEWS:-5}
+        PREVIEW_TTL_HOURS: ${PREVIEW_TTL_HOURS:-72}
+        API_PUBLIC_BASE_URL: ${API_PUBLIC_BASE_URL:-https://api-agent.flicks.dpdns.org}
+    confirm: []
 
   pg:
     description: Scoped read-only PostgreSQL inspection (protected secret tables blocked).

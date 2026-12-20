@@ -14,6 +14,7 @@ import time
 from langgraph.types import Command
 
 from .config import load_apps, load_settings
+from .embeddings import configure_embeddings
 from .graph import GraphDeps, build_company_graph, open_postgres_checkpointer
 from .hot_state import HotState
 from .hub import ToolHub
@@ -60,18 +61,29 @@ async def _process_task(graph, store: PostgresStore, hot_state: HotState | None,
         if resume_payload is not None:
             result = await graph.ainvoke(Command(resume=resume_payload), config=config)
         else:
+            meta = task.get("meta_json") or {}
             initial_state = {
                 "session_id": session_id,
                 "user_id": user_id,
                 "project_key": task.get("repo_path") or "global",
+                "repo_slug": task.get("repo_path") or "",
                 "channel": "task_queue",
-                "active_role": "pm_supervisor",
-                "next_role": "pm_supervisor",
+                "active_role": task.get("owner_role") or "ceo",
+                "next_role": task.get("owner_role") or "ceo",
+                "stage": task.get("stage") or "intake",
                 "messages": [{"role": "user", "content": f"{task['title']}\n\n{task.get('description') or ''}".strip()}],
                 "active_task_id": task_id,
-                "task_goal": task["title"],
+                "task_goal": f"{task['title']}\n\n{task.get('description') or ''}".strip(),
+                "evidence": dict(task.get("evidence_json") or {}),
+                "callback_on_complete": bool(task.get("callback_on_complete", True)),
+                "create_github_repo": bool(meta.get("create_github_repo", True)),
+                "is_ai_repo": bool(meta.get("is_ai_repo", True)),
                 "qa_bounces": 0,
+                "ceo_bounces": 0,
+                "escalation_rounds": 0,
                 "step_count": 0,
+                "llm_call_count": 0,
+                "started_at_ts": time.monotonic(),
                 "approved_call_ids": [],
                 "events": [],
                 "trace_id": tid,
@@ -111,6 +123,11 @@ async def run_worker() -> None:
         raise SystemExit("agent-orchestrator requires STORAGE_BACKEND=postgres")
 
     init_observability(settings, service_name="agent-orchestrator")
+    configure_embeddings(
+        enabled=settings.embeddings_enabled,
+        model_name=settings.embeddings_model,
+        cache_dir=settings.embeddings_cache_dir,
+    )
     store = PostgresStore(settings.postgres_dsn, settings.vault_key, min_size=1, max_size=6)
     await store.start()
 
@@ -172,6 +189,17 @@ async def run_worker() -> None:
                         log.info("Pruned %d expired otel_spans rows", pruned)
                     for sid, uid, st in await store.list_sessions_needing_summary(limit=5):
                         await maybe_refresh_summary(store, llm, user_id=uid, session_id=sid, messages=st.get("messages") or [])
+                    # Reap expired hosted previews cleanly.
+                    for exp in await store.list_expired_previews():
+                        pid = exp.get("pid")
+                        if pid and int(pid) > 1:
+                            try:
+                                import os as _os
+                                _os.kill(int(pid), signal.SIGTERM)
+                            except OSError:
+                                pass
+                        await store.stop_preview_record(exp["slug"], status="expired")
+                        log.info("Expired preview slug=%s", exp["slug"])
                 except Exception as exc:
                     log.warning("Maintenance pass failed: %s", type(exc).__name__)
 

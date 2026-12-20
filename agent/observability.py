@@ -415,3 +415,29 @@ def start_span(name: str, attributes: dict[str, Any] | None = None) -> Iterator[
             span.record_exception(exc)
             span.set_status(_Status(_StatusCode.ERROR, type(exc).__name__))
             raise
+
+
+@contextmanager
+def start_detached_span(name: str, attributes: dict[str, Any] | None = None) -> Iterator[Any]:
+    """Start a redacted OTel span without mutating ContextVar (safe inside async generators)."""
+    if not _OTEL_AVAILABLE or _provider is None:
+        yield _NoOpSpan()
+        return
+    tracer = _otel_trace.get_tracer("agent-hub")
+    span = tracer.start_span(name)
+    for k, v in redact_dict(attributes).items():
+        if isinstance(v, (dict, list)):
+            span.set_attribute(k, json.dumps(v))
+        elif v is not None:
+            span.set_attribute(k, v)
+    try:
+        yield span
+    except GeneratorExit:
+        span.set_attribute("cancelled_by_consumer", True)
+        raise
+    except BaseException as exc:
+        span.record_exception(exc)
+        span.set_status(_Status(_StatusCode.ERROR, type(exc).__name__))
+        raise
+    finally:
+        span.end()

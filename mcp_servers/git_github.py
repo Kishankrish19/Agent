@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import base64
 import fnmatch
 import os
 import re
@@ -49,7 +50,7 @@ def _root() -> Path:
     return root
 
 
-def _repo_dir(repo: str) -> Path:
+def _repo_dir(repo: str, *, require_git: bool = True) -> Path:
     root = _root()
     name = (repo or "").strip()
     if not name or name in (".", "..") or "/" in name or "\\" in name:
@@ -57,9 +58,21 @@ def _repo_dir(repo: str) -> Path:
     target = (root / name).resolve(strict=False)
     if not target.is_relative_to(root) or target == root:
         raise ToolError("Access denied: repo escapes WORKSPACES_ROOT")
-    if not target.exists() or not (target / ".git").exists():
+    if not target.exists():
+        raise ToolError(f"Repository directory not found: {name}")
+    if require_git and not (target / ".git").exists():
         raise ToolError(f"Git repository not found: {name}")
     return target
+
+
+def _prefix_repo_name(name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip()).strip("-.")[:64]
+    if not clean:
+        raise ToolError("Invalid repository name")
+    prefix = os.environ.get("GITHUB_REPO_PREFIX", "ai-").strip()
+    if prefix and not clean.lower().startswith(prefix.lower()):
+        clean = f"{prefix}{clean}"
+    return clean
 
 
 def _is_sensitive_name(path_str: str) -> bool:
@@ -69,20 +82,29 @@ def _is_sensitive_name(path_str: str) -> bool:
     return any(fnmatch.fnmatch(bn, pat) for pat in SENSITIVE_PATTERNS)
 
 
-def _run_git(cwd: Path, args: list[str], timeout: int = 30) -> str:
+def _run_git(cwd: Path, args: list[str], timeout: int = 30, extra_auth_token: str | None = None) -> str:
+    cmd = ["git"]
+    if extra_auth_token:
+        # Inject PAT strictly in-memory for this invocation; never persisted to .git/config.
+        b64 = base64.b64encode(f"x-access-token:{extra_auth_token}".encode("utf-8")).decode("ascii")
+        cmd += ["-c", f"http.https://github.com/.extraHeader=AUTHORIZATION: basic {b64}"]
+    cmd += args
     try:
         proc = subprocess.run(
-            ["git", *args],
+            cmd,
             cwd=str(cwd),
             shell=False,
             capture_output=True,
             text=True,
             timeout=timeout,
             check=False,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
     except subprocess.TimeoutExpired as exc:
         raise ToolError(f"git command timed out after {timeout}s") from exc
     out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    if extra_auth_token:
+        out = out.replace(extra_auth_token, "[REDACTED]")
     if proc.returncode != 0:
         raise ToolError(f"git failed ({proc.returncode}): {out[:1000]}")
     if len(out) > MAX_OUTPUT_CHARS:
@@ -115,6 +137,23 @@ def _github_request(ctx: Context, method: str, path: str, **kwargs) -> dict:
     if resp.status_code >= 400:
         raise ToolError(f"GitHub HTTP {resp.status_code}: {resp.text[:300]}")
     return resp.json() if resp.content else {"ok": True}
+
+
+@mcp.tool()
+def init_repo(repo: str, default_branch: str = "main") -> str:
+    """Initialize a local git repo inside WORKSPACES_ROOT/<repo> with a safe .gitignore."""
+    if not BRANCH_RE.fullmatch(default_branch) or ".." in default_branch:
+        raise ToolError("Invalid branch name")
+    cwd = _repo_dir(repo, require_git=False)
+    gitignore = cwd / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text(".env\n.env.*\n*.key\n*.pem\n*.db\n__pycache__/\nnode_modules/\n.venv/\n", encoding="utf-8")
+    if (cwd / ".git").exists():
+        return "Already a git repository."
+    out = _run_git(cwd, ["init", "-b", default_branch])
+    _run_git(cwd, ["config", "user.name", "AI Software Company"])
+    _run_git(cwd, ["config", "user.email", "agents@agent-hub.local"])
+    return out
 
 
 @mcp.tool()
@@ -172,15 +211,101 @@ def commit_changes(repo: str, message: str, paths: list[str] | None = None) -> s
 
 
 @mcp.tool(annotations=ToolAnnotations(destructive_hint=True))
+def create_github_repo(name: str, ctx: Context, description: str = "", private: bool = True) -> dict:
+    """Create a GitHub repository via REST API (defaults private=True; applies GITHUB_REPO_PREFIX)."""
+    default_priv = os.environ.get("GITHUB_DEFAULT_PRIVATE", "true").strip().lower() == "true"
+    use_private = True if (default_priv and private is not False) else bool(private)
+    repo_name = _prefix_repo_name(name)
+    data = _github_request(
+        ctx,
+        "POST",
+        "/user/repos",
+        json={"name": repo_name, "description": (description or "")[:300], "private": use_private, "auto_init": False},
+    )
+    return {
+        "ok": True,
+        "name": data.get("name", repo_name),
+        "owner": (data.get("owner") or {}).get("login", ""),
+        "full_name": data.get("full_name", ""),
+        "private": data.get("private", use_private),
+        "html_url": data.get("html_url", ""),
+        "clone_url": data.get("clone_url", ""),
+    }
+
+
+@mcp.tool()
+def set_github_remote(repo: str, owner: str, github_repo: str, remote: str = "origin") -> str:
+    """Configure a clean token-less HTTPS GitHub remote URL (no credentials written to .git/config)."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", owner) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", github_repo):
+        raise ToolError("Invalid GitHub owner or repo name")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", remote):
+        raise ToolError("Invalid remote name")
+    cwd = _repo_dir(repo)
+    url = f"https://github.com/{owner}/{github_repo}.git"
+    try:
+        _run_git(cwd, ["remote", "set-url", remote, url])
+    except ToolError:
+        _run_git(cwd, ["remote", "add", remote, url])
+    return f"Remote {remote} -> {url}"
+
+
+@mcp.tool()
+def get_pull_request(owner: str, repo: str, pull_number: int, ctx: Context) -> dict:
+    """Inspect a GitHub pull request's status, mergeability, and diff summary."""
+    data = _github_request(
+        ctx,
+        "GET",
+        f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls/{int(pull_number)}",
+    )
+    return {
+        "number": data.get("number"),
+        "state": data.get("state"),
+        "title": data.get("title"),
+        "html_url": data.get("html_url"),
+        "merged": bool(data.get("merged")),
+        "mergeable": data.get("mergeable"),
+        "changed_files": data.get("changed_files"),
+        "additions": data.get("additions"),
+        "deletions": data.get("deletions"),
+        "head": (data.get("head") or {}).get("ref"),
+        "base": (data.get("base") or {}).get("ref"),
+    }
+
+
+@mcp.tool()
+def list_pull_requests(owner: str, repo: str, ctx: Context, state: str = "open") -> list[dict]:
+    """List pull requests for a GitHub repo."""
+    st = state if state in ("open", "closed", "all") else "open"
+    data = _github_request(
+        ctx,
+        "GET",
+        f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls",
+        params={"state": st, "per_page": 20},
+    )
+    if not isinstance(data, list):
+        return []
+    return [
+        {
+            "number": p.get("number"), "title": p.get("title"), "state": p.get("state"),
+            "html_url": p.get("html_url"), "head": (p.get("head") or {}).get("ref"),
+            "base": (p.get("base") or {}).get("ref"),
+        }
+        for p in data
+    ]
+
+
+@mcp.tool(annotations=ToolAnnotations(destructive_hint=True))
 def push_branch(repo: str, branch: str, ctx: Context, remote: str = "origin") -> str:
-    """Push a local branch to remote (requires approval)."""
+    """Push a local branch to remote using transient in-memory token header (requires approval on non-AI repos)."""
     if not BRANCH_RE.fullmatch(branch) or ".." in branch:
         raise ToolError("Invalid branch name")
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", remote):
         raise ToolError("Invalid remote name")
-    # Ensure auth token is available via vault when pushing HTTPS remotes
-    _ = _github_headers(ctx)
-    return _run_git(_repo_dir(repo), ["push", "-u", remote, branch], timeout=60)
+    creds = credentials_from(ctx)
+    token = str(creds.get("token", "")).strip()
+    if not token:
+        raise ToolError(f"{AUTH_FAILED}: GitHub token missing")
+    return _run_git(_repo_dir(repo), ["push", "-u", remote, branch], timeout=60, extra_auth_token=token)
 
 
 @mcp.tool(annotations=ToolAnnotations(destructive_hint=True))
@@ -193,13 +318,20 @@ def delete_branch(repo: str, branch: str) -> str:
 
 @mcp.tool(annotations=ToolAnnotations(destructive_hint=True))
 def create_pull_request(owner: str, repo: str, title: str, head: str, base: str, body: str, ctx: Context) -> dict:
-    """Open a GitHub pull request (requires approval)."""
-    return _github_request(
+    """Open a GitHub pull request (requires approval on non-AI repos)."""
+    data = _github_request(
         ctx,
         "POST",
         f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls",
         json={"title": title, "head": head, "base": base, "body": body},
     )
+    return {
+        "ok": True,
+        "number": data.get("number"),
+        "html_url": data.get("html_url", ""),
+        "state": data.get("state", "open"),
+        "title": data.get("title", title),
+    }
 
 
 @mcp.tool(annotations=ToolAnnotations(destructive_hint=True))

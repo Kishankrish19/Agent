@@ -2,21 +2,31 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import inspect
+import io
 import json
 import logging
+import mimetypes
+import os
+import re
+import signal
+import time
+import zipfile
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import ROOT, load_apps, load_settings
+from .embeddings import configure_embeddings
 from .hot_state import HotState
 from .hub import ToolHub
 from .llm import LLM
@@ -40,6 +50,11 @@ settings = load_settings()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_observability(settings)
+    configure_embeddings(
+        enabled=settings.embeddings_enabled,
+        model_name=settings.embeddings_model,
+        cache_dir=settings.embeddings_cache_dir,
+    )
     app.state.store = build_store(settings)
     await app.state.store.start()
     app.state.hot_state = None
@@ -135,6 +150,8 @@ class TaskCreateIn(BaseModel):
     repo_path: str | None = None
     priority: int = Field(default=5, ge=1, le=9)
     depends_on: list[str] = Field(default_factory=list)
+    callback_on_complete: bool = True
+    create_github_repo: bool = True
 
 
 class TaskActionIn(BaseModel):
@@ -143,7 +160,7 @@ class TaskActionIn(BaseModel):
 
 class MemoryCreateIn(BaseModel):
     project_key: str = Field(default="global", max_length=80)
-    kind: str = Field(pattern="^(brief|invariant|decision|preference|summary)$")
+    kind: str = Field(pattern="^(brief|invariant|decision|preference|summary|pa_note|report)$")
     title: str = Field(min_length=1, max_length=200)
     content: str = Field(min_length=1, max_length=8000)
     pinned: bool = False
@@ -152,6 +169,7 @@ class MemoryCreateIn(BaseModel):
 class CallTokenIn(BaseModel):
     session_id: str | None = None
     room_name: str | None = None
+    greeting_text: str | None = Field(default=None, max_length=320)
 
 
 class PushTokenIn(BaseModel):
@@ -479,11 +497,16 @@ async def forget_credentials(name: str, request: Request, user: str = Depends(cu
 
 # --- Phase C endpoints: tasks, approvals, shared memories --------------------
 @app.get("/v1/tasks")
-async def list_tasks(request: Request, status: str | None = None, user: str = Depends(current_user)):
+async def list_tasks(
+    request: Request,
+    status: str | None = None,
+    parent_only: bool = False,
+    user: str = Depends(current_user),
+):
     store = request.app.state.store
     if not hasattr(store, "list_tasks"):
         raise HTTPException(501, "Tasks require STORAGE_BACKEND=postgres")
-    return await store.list_tasks(user, status=status)
+    return await store.list_tasks(user, status=status, parent_only=parent_only)
 
 
 @app.post("/v1/tasks", status_code=201)
@@ -491,16 +514,22 @@ async def create_task(body: TaskCreateIn, request: Request, user: str = Depends(
     store = request.app.state.store
     if not hasattr(store, "create_task"):
         raise HTTPException(501, "Tasks require STORAGE_BACKEND=postgres")
+    raw_slug = body.repo_path or body.title
+    slug = re.sub(r"[^a-z0-9]+", "-", raw_slug.lower()).strip("-")[:40] or "ai-project"
     tid = await store.create_task(
         user_id=user,
         title=body.title,
         description=body.description,
         session_id=body.session_id,
-        repo_path=body.repo_path,
+        owner_role="ceo",
+        repo_path=slug,
         priority=body.priority,
         depends_on=body.depends_on,
+        stage="intake",
+        callback_on_complete=body.callback_on_complete,
+        meta_json={"create_github_repo": body.create_github_repo, "requested_via": "http_api"},
     )
-    return {"id": tid, "status": "queued"}
+    return {"id": tid, "status": "queued", "stage": "intake", "owner_role": "ceo", "repo_slug": slug}
 
 
 @app.get("/v1/tasks/{task_id}")
@@ -565,6 +594,312 @@ async def list_memories(request: Request, project_key: str | None = None, user: 
     if not hasattr(store, "list_memories"):
         raise HTTPException(501, "Memories require STORAGE_BACKEND=postgres")
     return await store.list_memories(user, project_key=project_key)
+
+
+@app.get("/v1/memories/search")
+async def search_memories_endpoint(
+    q: str,
+    request: Request,
+    project_key: str | None = None,
+    limit: int = 8,
+    user: str = Depends(current_user),
+):
+    store = request.app.state.store
+    lim = min(max(1, limit), 25)
+    if hasattr(store, "hybrid_search_memories"):
+        return await store.hybrid_search_memories(user, q, project_key=project_key, limit=lim)
+    if hasattr(store, "search_memories"):
+        return await store.search_memories(user, q, project_key=project_key, limit=lim)
+    raise HTTPException(501, "Memories require STORAGE_BACKEND=postgres")
+
+
+# --- Phase F endpoints: company dashboard, reports, escalations, previews, ZIPs ---
+_ZIP_EXCLUDED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache"})
+_ZIP_EXCLUDED_PATTERNS = (".env", ".env.*", "*.key", "*.pem", "*.p12", "*.db", "*.db-*", "*.sqlite*")
+
+
+def _sign_download_token(user: str, slug: str, exp: int) -> str:
+    msg = f"dl:{user}:{slug}:{exp}".encode("utf-8")
+    return hmac.new(settings.vault_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def _is_zip_excluded(rel_path: Path) -> bool:
+    import fnmatch
+
+    for part in rel_path.parts:
+        if part in _ZIP_EXCLUDED_DIRS:
+            return True
+    name = rel_path.name.lower()
+    if name == ".env.example":
+        return False
+    return any(fnmatch.fnmatch(name, pat) for pat in _ZIP_EXCLUDED_PATTERNS)
+
+
+def _dir_size_bytes(directory: Path) -> tuple[int, int]:
+    total = 0
+    files = 0
+    for p in directory.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(directory)
+        if _is_zip_excluded(rel):
+            continue
+        files += 1
+        try:
+            total += p.stat().st_size
+        except OSError:
+            pass
+    return files, total
+
+
+def _build_project_zip(directory: Path) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(directory.rglob("*")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = p.relative_to(directory)
+            if _is_zip_excluded(rel):
+                continue
+            zf.write(p, arcname=f"{directory.name}/{rel.as_posix()}")
+    return buf.getvalue()
+
+
+@app.get("/v1/reports")
+async def list_reports_endpoint(
+    request: Request,
+    task_id: str | None = None,
+    project_key: str | None = None,
+    limit: int = 40,
+    user: str = Depends(current_user),
+):
+    store = request.app.state.store
+    if not hasattr(store, "list_work_reports"):
+        raise HTTPException(501, "Reports require STORAGE_BACKEND=postgres")
+    return await store.list_work_reports(user, task_id=task_id, project_key=project_key, limit=min(max(1, limit), 100))
+
+
+@app.get("/v1/escalations")
+async def list_escalations_endpoint(
+    request: Request,
+    task_id: str | None = None,
+    decision: str | None = None,
+    limit: int = 40,
+    user: str = Depends(current_user),
+):
+    store = request.app.state.store
+    if not hasattr(store, "list_escalations"):
+        raise HTTPException(501, "Escalations require STORAGE_BACKEND=postgres")
+    return await store.list_escalations(user, task_id=task_id, decision=decision, limit=min(max(1, limit), 100))
+
+
+@app.get("/v1/calls")
+async def list_calls_endpoint(request: Request, limit: int = 25, user: str = Depends(current_user)):
+    store = request.app.state.store
+    if not hasattr(store, "list_callbacks"):
+        raise HTTPException(501, "Call history requires STORAGE_BACKEND=postgres")
+    return await store.list_callbacks(user, limit=min(max(1, limit), 100))
+
+
+@app.get("/v1/previews")
+async def list_previews_endpoint(request: Request, status: str | None = None, user: str = Depends(current_user)):
+    store = request.app.state.store
+    if not hasattr(store, "list_previews"):
+        raise HTTPException(501, "Previews require STORAGE_BACKEND=postgres")
+    return await store.list_previews(user_id=user, status=status)
+
+
+@app.post("/v1/previews/{slug}/stop")
+async def stop_preview_endpoint(slug: str, request: Request, user: str = Depends(current_user)):
+    store = request.app.state.store
+    if not hasattr(store, "get_preview"):
+        raise HTTPException(501, "Previews require STORAGE_BACKEND=postgres")
+    prev = await store.get_preview(slug, user_id=user)
+    if not prev:
+        raise HTTPException(404, "No such preview")
+    pid = prev.get("pid")
+    if pid and int(pid) > 1:
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except OSError:
+            pass
+    await store.stop_preview_record(slug, status="stopped")
+    return {"ok": True, "slug": slug, "status": "stopped"}
+
+
+@app.get("/v1/projects")
+async def list_projects(request: Request, user: str = Depends(current_user)):
+    ws_root = settings.workspaces_root.resolve()
+    ws_root.mkdir(parents=True, exist_ok=True)
+    previews_by_slug: dict[str, dict[str, Any]] = {}
+    if hasattr(request.app.state.store, "list_previews"):
+        for p in await request.app.state.store.list_previews(user_id=user):
+            previews_by_slug[p["slug"]] = p
+    projects = []
+    for entry in sorted(ws_root.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+        if not entry.is_dir() or entry.name.startswith(("_", ".")):
+            continue
+        files_count, size_bytes = _dir_size_bytes(entry)
+        prev = previews_by_slug.get(entry.name) or {}
+        projects.append(
+            {
+                "slug": entry.name,
+                "files_count": files_count,
+                "size_bytes": size_bytes,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(entry.stat().st_mtime)),
+                "preview_status": prev.get("status"),
+                "preview_url": prev.get("public_url"),
+                "github_url": prev.get("github_url"),
+                "download_path": f"/v1/projects/{entry.name}/download",
+            }
+        )
+    return projects
+
+
+@app.post("/v1/projects/{slug}/download-link")
+async def create_download_link(slug: str, user: str = Depends(current_user)):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", slug) or slug.startswith("_"):
+        raise HTTPException(400, "Invalid project slug")
+    ws_root = settings.workspaces_root.resolve()
+    target = (ws_root / slug).resolve()
+    if not target.is_relative_to(ws_root) or not target.is_dir():
+        raise HTTPException(404, "Project not found")
+    exp = int(time.time()) + 600  # 10 min signed link for mobile DownloadManager / browser
+    sig = _sign_download_token(user, slug, exp)
+    url = f"{settings.api_public_base_url}/v1/projects/{slug}/download?u={user}&exp={exp}&sig={sig}"
+    return {"slug": slug, "url": url, "expires_at": exp}
+
+
+@app.get("/v1/projects/{slug}/download")
+async def download_project_zip(slug: str, request: Request, u: str = "", exp: int = 0, sig: str = ""):
+    # Allow either Bearer API key OR short-lived HMAC signed link.
+    if sig and exp and u:
+        if time.time() > exp:
+            raise HTTPException(410, "Download link expired")
+        expected = _sign_download_token(u, slug, exp)
+        if not hmac.compare_digest(sig.encode("utf-8"), expected.encode("utf-8")):
+            raise HTTPException(403, "Invalid download signature")
+    else:
+        current_user(request)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", slug) or slug.startswith("_"):
+        raise HTTPException(400, "Invalid project slug")
+    ws_root = settings.workspaces_root.resolve()
+    target = (ws_root / slug).resolve()
+    if not target.is_relative_to(ws_root) or not target.is_dir():
+        raise HTTPException(404, "Project not found")
+    data = await asyncio.get_running_loop().run_in_executor(None, _build_project_zip, target)
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{slug}.zip"'},
+    )
+
+
+@app.get("/v1/company/summary")
+async def company_summary(request: Request, user: str = Depends(current_user)):
+    store = request.app.state.store
+    tasks = await store.list_tasks(user, parent_only=True, limit=20) if hasattr(store, "list_tasks") else []
+    approvals = await store.list_approvals(user, status="pending") if hasattr(store, "list_approvals") else []
+    reports = await store.list_work_reports(user, limit=15) if hasattr(store, "list_work_reports") else []
+    escalations = await store.list_escalations(user, limit=15) if hasattr(store, "list_escalations") else []
+    previews = await store.list_previews(user_id=user) if hasattr(store, "list_previews") else []
+    calls = await store.list_callbacks(user, limit=15) if hasattr(store, "list_callbacks") else []
+    pa_notes = await store.list_memories(user, limit=20) if hasattr(store, "list_memories") else []
+    return {
+        "counts": {
+            "active_tasks": sum(1 for t in tasks if t["status"] in ("queued", "running", "waiting_approval")),
+            "completed_tasks": sum(1 for t in tasks if t["status"] == "done"),
+            "pending_approvals": len(approvals),
+            "active_previews": sum(1 for p in previews if p["status"] == "active"),
+            "reports": len(reports),
+            "escalations": len(escalations),
+        },
+        "tasks": tasks,
+        "pending_approvals": approvals,
+        "reports": reports,
+        "escalations": escalations,
+        "previews": previews,
+        "calls": calls,
+        "pa_notes": [m for m in pa_notes if m.get("kind") == "pa_note"][:10],
+    }
+
+
+async def _serve_preview(slug: str, asset_path: str, request: Request):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", slug):
+        raise HTTPException(404, "Preview not found")
+    store = request.app.state.store
+    if not hasattr(store, "get_preview"):
+        raise HTTPException(404, "Preview registry unavailable")
+    prev = await store.get_preview(slug)
+    if not prev or prev["status"] != "active":
+        raise HTTPException(404, "Preview not active")
+
+    tok_hash = prev.get("access_token_sha256") or ""
+    supplied = request.query_params.get("t") or request.cookies.get(f"preview_tok_{slug}") or ""
+    set_cookie = False
+    if tok_hash:
+        if not supplied:
+            raise HTTPException(403, "Preview token required")
+        sup_hash = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(sup_hash.encode("utf-8"), tok_hash.encode("utf-8")):
+            raise HTTPException(403, "Invalid preview token")
+        set_cookie = bool(request.query_params.get("t"))
+
+    if prev["mode"] == "static":
+        ws_root = settings.workspaces_root.resolve()
+        base = (ws_root / prev["entry_dir"]).resolve()
+        if not base.is_relative_to(ws_root):
+            raise HTTPException(403, "Invalid preview directory")
+        rel = (asset_path or "index.html").lstrip("/") or "index.html"
+        target = (base / rel).resolve()
+        if not target.is_relative_to(base) or not target.is_file():
+            target = (base / "index.html").resolve()
+        if not target.is_file():
+            raise HTTPException(404, "Asset not found")
+        mime, _ = mimetypes.guess_type(str(target))
+        resp = FileResponse(target, media_type=mime or "application/octet-stream")
+    else:
+        port = prev.get("port")
+        if not port:
+            raise HTTPException(502, "Preview port missing")
+        upstream = f"http://127.0.0.1:{int(port)}/{asset_path.lstrip('/')}"
+        if request.url.query:
+            upstream += f"?{request.url.query}"
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            up = await client.request(
+                request.method,
+                upstream,
+                content=await request.body(),
+                headers={k: v for k, v in request.headers.items() if k.lower() not in ("host", "cookie", "authorization")},
+            )
+        resp = Response(content=up.content, status_code=up.status_code, media_type=up.headers.get("content-type"))
+
+    if set_cookie:
+        resp.set_cookie(
+            key=f"preview_tok_{slug}",
+            value=supplied,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+            path=f"/apps/{slug}",
+            max_age=3600 * 12,
+        )
+    return resp
+
+
+@app.api_route("/apps/{slug}", methods=["GET", "POST"], include_in_schema=False)
+async def preview_root_no_slash(slug: str, request: Request):
+    return await _serve_preview(slug, "index.html", request)
+
+
+@app.api_route("/apps/{slug}/", methods=["GET", "POST"], include_in_schema=False)
+async def preview_root(slug: str, request: Request):
+    return await _serve_preview(slug, "index.html", request)
+
+
+@app.api_route("/apps/{slug}/{asset_path:path}", methods=["GET", "POST"], include_in_schema=False)
+async def preview_asset(slug: str, asset_path: str, request: Request):
+    return await _serve_preview(slug, asset_path, request)
 
 
 @app.post("/v1/memories", status_code=201)
@@ -635,6 +970,7 @@ async def create_call_token(body: CallTokenIn, request: Request, user: str = Dep
         .to_jwt()
     )
 
+    greeting = (body.greeting_text or "").strip() or "Hi Boss, what should I assign to the team or check for you today?"
     if request.app.state.hot_state is not None:
         await request.app.state.hot_state.set_call_state(
             call_id,
@@ -642,7 +978,13 @@ async def create_call_token(body: CallTokenIn, request: Request, user: str = Dep
         )
         await request.app.state.hot_state.client.xadd(
             CALL_JOIN_STREAM_KEY,
-            {"call_id": call_id, "room_name": room_name, "user_id": user, "session_id": session_id},
+            {
+                "call_id": call_id,
+                "room_name": room_name,
+                "user_id": user,
+                "session_id": session_id,
+                "greeting_text": greeting,
+            },
             maxlen=500,
             approximate=True,
         )
@@ -806,6 +1148,7 @@ async def answer_call_endpoint(call_id: str, request: Request, user: str = Depen
         "turn_epoch": turn_epoch,
         "reason": state.get("reason", ""),
         "summary": state.get("summary", ""),
+        "preview_url": state.get("preview_url", ""),
         "ice_servers": [
             {"urls": [f"stun:{settings.turn_domain}:3478"]},
             {"urls": [f"turns:{settings.turn_domain}:5349?transport=tcp"]},

@@ -41,9 +41,23 @@ class Settings:
     context_budget_work: int = 5500
     history_budget_voice: int = 2000
     history_budget_work: int = 6500
-    max_graph_steps: int = 16
+    max_graph_steps: int = 40
     max_qa_bounces: int = 2
+    max_ceo_bounces: int = 1
+    max_escalation_rounds: int = 2
+    max_task_llm_calls: int = 60
+    task_timeout_sec: int = 900
     orchestrator_poll_sec: float = 1.0
+    # Phase F: Hybrid RAG (pgvector + fastembed), Preview Hosting & GitHub IT workflow
+    embeddings_enabled: bool = True
+    embeddings_model: str = "BAAI/bge-small-en-v1.5"
+    embeddings_cache_dir: Path = field(default_factory=lambda: ROOT / "data" / "embeddings")
+    preview_port_min: int = 18000
+    preview_port_max: int = 18099
+    max_active_previews: int = 5
+    preview_ttl_hours: int = 72
+    github_default_private: bool = True
+    github_repo_prefix: str = "ai-"
     # Phase D: LiveKit WebRTC, TURN & Piper TTS
     livekit_url: str = "http://127.0.0.1:7880"
     livekit_public_url: str = "wss://rtc-agent.flicks.dpdns.org"
@@ -138,9 +152,22 @@ def load_settings() -> Settings:
         context_budget_work=int(os.environ.get("CONTEXT_BUDGET_WORK", "5500")),
         history_budget_voice=int(os.environ.get("HISTORY_BUDGET_VOICE", "2000")),
         history_budget_work=int(os.environ.get("HISTORY_BUDGET_WORK", "6500")),
-        max_graph_steps=int(os.environ.get("MAX_GRAPH_STEPS", "16")),
+        max_graph_steps=int(os.environ.get("MAX_GRAPH_STEPS", "40")),
         max_qa_bounces=int(os.environ.get("MAX_QA_BOUNCES", "2")),
+        max_ceo_bounces=int(os.environ.get("MAX_CEO_BOUNCES", "1")),
+        max_escalation_rounds=int(os.environ.get("MAX_ESCALATION_ROUNDS", "2")),
+        max_task_llm_calls=int(os.environ.get("MAX_TASK_LLM_CALLS", "60")),
+        task_timeout_sec=int(os.environ.get("TASK_TIMEOUT_SEC", "900")),
         orchestrator_poll_sec=float(os.environ.get("ORCHESTRATOR_POLL_SEC", "1.0")),
+        embeddings_enabled=os.environ.get("EMBEDDINGS_ENABLED", "true").strip().lower() == "true",
+        embeddings_model=os.environ.get("EMBEDDINGS_MODEL", "BAAI/bge-small-en-v1.5").strip(),
+        embeddings_cache_dir=_rel_path("EMBEDDINGS_CACHE_DIR", "data/embeddings"),
+        preview_port_min=int(os.environ.get("PREVIEW_PORT_MIN", "18000")),
+        preview_port_max=int(os.environ.get("PREVIEW_PORT_MAX", "18099")),
+        max_active_previews=int(os.environ.get("MAX_ACTIVE_PREVIEWS", "5")),
+        preview_ttl_hours=int(os.environ.get("PREVIEW_TTL_HOURS", "72")),
+        github_default_private=os.environ.get("GITHUB_DEFAULT_PRIVATE", "true").strip().lower() == "true",
+        github_repo_prefix=os.environ.get("GITHUB_REPO_PREFIX", "ai-").strip(),
         livekit_url=os.environ.get("LIVEKIT_URL", "http://127.0.0.1:7880").strip(),
         livekit_public_url=os.environ.get("LIVEKIT_PUBLIC_URL", "wss://rtc-agent.flicks.dpdns.org").strip(),
         livekit_api_key=os.environ.get("LIVEKIT_API_KEY", "").strip(),

@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from .observability import start_span
+from .observability import start_detached_span, start_span
 
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 VOICE_ROLES = frozenset({"voice_concierge", "voice", "dispatch", "router"})
@@ -313,7 +313,7 @@ class LLM:
         total_retries = 0
         last_error = "unknown error"
 
-        with start_span(
+        with start_detached_span(
             "freellmapi.chat",
             {
                 "llm.role": role,

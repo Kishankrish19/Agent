@@ -18,6 +18,7 @@ from langgraph.types import interrupt
 from ..loop import AUTH_FAILED_MARKER, MAX_TOOL_RESULT_CHARS, answer_call, unanswered_calls
 from ..memory import estimate_tokens, truncate_to_tokens
 from ..observability import current_trace_id, redact_dict
+from ..reports import record_work_report
 from .supervisor import emit_callback_with_dedupe
 
 log = logging.getLogger("agent.graph.workers")
@@ -35,19 +36,27 @@ ROLE_PROMPTS: dict[str, str] = {
         "Never claim changes were coded unless coder executes them."
     ),
     "coder": (
-        "You are the Senior Software Engineer. Implement changes inside workspaces/<repo> on a feature branch, "
-        "run allowlisted checks/tests via build.run_allowlisted, and commit locally (never stage .env or keys). "
-        "Never fabricate tool results."
+        "You are the Senior Software Engineer. Implement changes cleanly inside workspaces/<repo_slug>. "
+        "Initialize a local git repo (git.init_repo) and feature branch (feat/*) if needed, run allowlisted checks/tests, "
+        "and commit locally (never stage .env or keys). "
+        "If GitHub credentials are saved and a private repo was requested, create a private repo, push your feature branch, and open a PR (never merge main). "
+        "If unsure or needing approval on a routine choice, call escalate_to_manager. Never fabricate tool results."
+    ),
+    "devops_deployer": (
+        "You are the DevOps & Preview Engineer. Deploy verified apps inside workspaces/<repo_slug> "
+        "using preview.deploy_static (preferred for HTML/CSS/JS) or preview.deploy_process (loopback 127.0.0.1:18000-18099 only). "
+        "Always run preview.health_check afterward and report the exact live URL, mode, port, and HTTP status."
     ),
     "qa_reviewer": (
-        "You are the QA & Code Reviewer. Inspect git_diff, read modified files, and run allowlisted tests. "
+        "You are the QA & Code Reviewer. Inspect git_diff, read modified files, run allowlisted tests, "
+        "and if a preview slug exists call preview.health_check to verify HTTP < 400. "
         "Conclude clearly with QA_PASS if all acceptance criteria pass, or QA_FAIL: <concise reason> if anything fails."
     ),
 }
 
-# Least-privilege MCP tool allowlists per role.
+# Least-privilege MCP tool allowlists per role (enforces IT-team separation of duties).
 ROLE_TOOL_ALLOWLIST: dict[str, dict[str, list[str]]] = {
-    "voice_concierge": {},  # synthetic control tools only; no fs/git/pg/build direct mutations
+    "voice_concierge": {},
     "architect": {
         "fs": ["list_dir", "read_file", "search_text"],
         "git": ["git_status", "git_diff", "git_log"],
@@ -55,14 +64,23 @@ ROLE_TOOL_ALLOWLIST: dict[str, dict[str, list[str]]] = {
     },
     "coder": {
         "fs": ["*"],
-        "git": ["git_status", "git_diff", "git_log", "create_branch", "commit_changes", "push_branch", "delete_branch", "create_pull_request"],
+        "git": [
+            "init_repo", "git_status", "git_diff", "git_log",
+            "create_branch", "commit_changes", "create_github_repo",
+            "set_github_remote", "push_branch", "create_pull_request",
+        ],
         "build": ["run_allowlisted", "run_custom_command"],
+    },
+    "devops_deployer": {
+        "fs": ["list_dir", "read_file"],
+        "preview": ["allocate_port", "deploy_static", "deploy_process", "health_check", "list_previews", "stop_preview"],
     },
     "qa_reviewer": {
         "fs": ["list_dir", "read_file", "search_text"],
-        "git": ["git_status", "git_diff", "git_log"],
+        "git": ["git_status", "git_diff", "git_log", "get_pull_request", "list_pull_requests"],
         "pg": ["list_tables", "describe_table", "query_readonly"],
         "build": ["run_allowlisted"],
+        "preview": ["health_check", "list_previews"],
     },
 }
 
@@ -139,6 +157,24 @@ SYNTHETIC_ARCHITECT_TOOLS: list[dict[str, Any]] = [
     }
 ]
 
+SYNTHETIC_ESCALATION_TOOL: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "escalate_to_manager",
+            "description": "Escalate a doubt, design question, or routine approval up to the Engineering Manager.",
+            "parameters": {
+                "type": "object",
+                "required": ["question"],
+                "properties": {
+                    "kind": {"type": "string", "enum": ["doubt", "approval", "scope", "blocker"]},
+                    "question": {"type": "string"},
+                },
+            },
+        },
+    }
+]
+
 
 def _deterministic_approval_id(session_id: str, call_id: str) -> str:
     digest = hashlib.sha256(f"{session_id}:{call_id}".encode("utf-8")).hexdigest()[:16]
@@ -151,7 +187,9 @@ def _tools_for_role(hub, role: str) -> list[dict[str, Any]]:
     if role == "voice_concierge":
         tools = [*SYNTHETIC_VOICE_TOOLS]
     elif role == "architect":
-        tools = [*tools, *SYNTHETIC_ARCHITECT_TOOLS]
+        tools = [*tools, *SYNTHETIC_ARCHITECT_TOOLS, *SYNTHETIC_ESCALATION_TOOL]
+    elif role in ("coder", "devops_deployer", "qa_reviewer"):
+        tools = [*tools, *SYNTHETIC_ESCALATION_TOOL]
     return tools
 
 
@@ -207,6 +245,29 @@ async def _run_synthetic_tool(deps, state: dict[str, Any], name: str, arguments:
         )
         return False, json.dumps({"ok": True, "memory_id": mid}), extra_updates
 
+    if name == "escalate_to_manager":
+        question = str(arguments.get("question") or "").strip()[:1200]
+        kind = str(arguments.get("kind") or "doubt").strip()
+        if not question:
+            return True, "question is required", extra_updates
+        esc_id = None
+        if hasattr(deps.store, "create_escalation"):
+            esc_id = await deps.store.create_escalation(
+                user_id=user_id,
+                task_id=state.get("active_task_id"),
+                from_role=state.get("active_role", "coder"),
+                to_role="pm_supervisor",
+                kind=kind if kind in ("doubt", "approval", "scope", "blocker") else "doubt",
+                question=question,
+                round_num=int(state.get("escalation_rounds", 0)) + 1,
+                evidence_json=state.get("evidence") or {},
+            )
+        extra_updates["pending_escalation_id"] = esc_id
+        extra_updates["stage"] = "escalation_manager"
+        extra_updates["next_role"] = "pm_supervisor"
+        extra_updates["handoff_note"] = f"{state.get('active_role','worker')} escalated ({kind}): {question}"
+        return False, json.dumps({"ok": True, "escalation_id": esc_id, "routed_to": "pm_supervisor"}), extra_updates
+
     return True, f"Unknown internal tool: {name}", extra_updates
 
 
@@ -244,7 +305,7 @@ def make_worker_node(deps, role: str):
                 answer_call(temp, call, "Error: arguments were not a valid JSON object.")
                 return {"step_count": step, "active_role": role, "next_role": role, "messages": temp["messages"]}
 
-            if fname in {"list_active_tasks", "enqueue_task", "task_control", "handoff_to_supervisor", "write_decision"}:
+            if fname in {"list_active_tasks", "enqueue_task", "task_control", "handoff_to_supervisor", "write_decision", "escalate_to_manager"}:
                 is_err, text, extra = await _run_synthetic_tool(deps, state, fname, arguments)
                 temp = {"messages": messages}
                 answer_call(temp, call, f"Error: {text}" if is_err else text)
@@ -278,8 +339,14 @@ def make_worker_node(deps, role: str):
                     answer_call(temp, call, f"Error: role '{role}' is not permitted to call {app}.{tool}.")
                     return {"step_count": step, "active_role": role, "next_role": role, "messages": temp["messages"]}
 
-            # Durable HITL approval interrupt (idempotent approval_id across checkpoint replay).
-            if conn.needs_confirmation(tool) and call_id not in approved_ids:
+            # Tier 1 internal auto-approval for private AI-created repo PR flow; Tier 2 Boss gate for everything destructive.
+            tier1_ai_git = (
+                app == "git"
+                and state.get("is_ai_repo")
+                and tool in ("create_github_repo", "push_branch", "create_pull_request")
+                and (tool != "create_github_repo" or arguments.get("private", True) is not False)
+            )
+            if conn.needs_confirmation(tool) and not tier1_ai_git and call_id not in approved_ids:
                 approval_id = _deterministic_approval_id(session_id, call_id)
                 created = False
                 if hasattr(deps.store, "create_approval"):
@@ -391,6 +458,33 @@ def make_worker_node(deps, role: str):
                 return {"step_count": step, "active_role": role, "next_role": role, "messages": messages}
 
             clipped = text[:MAX_TOOL_RESULT_CHARS] or ("Error" if is_error else "Done")
+            evidence = dict(state.get("evidence") or {})
+            if not is_error:
+                try:
+                    parsed_res = json.loads(clipped)
+                    if isinstance(parsed_res, dict):
+                        if app == "preview" and tool in ("deploy_static", "deploy_process") and parsed_res.get("url"):
+                            evidence["preview_url"] = parsed_res["url"]
+                            evidence["preview_slug"] = parsed_res.get("slug", "")
+                            evidence["preview_port"] = parsed_res.get("port")
+                            evidence["preview_mode"] = parsed_res.get("mode", "")
+                        elif app == "preview" and tool == "health_check":
+                            evidence["http_status"] = parsed_res.get("http_status")
+                            evidence["preview_healthy"] = bool(parsed_res.get("ok"))
+                        elif app == "git" and tool == "create_github_repo" and parsed_res.get("html_url"):
+                            evidence["github_url"] = parsed_res["html_url"]
+                            evidence["github_owner"] = parsed_res.get("owner", "")
+                            evidence["github_repo"] = parsed_res.get("name", "")
+                        elif app == "git" and tool == "create_pull_request" and parsed_res.get("html_url"):
+                            evidence["github_pr_url"] = parsed_res["html_url"]
+                            evidence["github_pr_number"] = parsed_res.get("number")
+                        elif app == "build" and tool == "run_allowlisted":
+                            evidence["build_ok"] = bool(parsed_res.get("ok"))
+                except (ValueError, TypeError):
+                    pass
+                if evidence != (state.get("evidence") or {}) and task_id and hasattr(deps.store, "update_task_status"):
+                    await deps.store.update_task_status(task_id, "running", evidence_patch=evidence)
+
             temp = {"messages": messages}
             answer_call(temp, call, f"Error: {clipped}" if is_error else clipped)
             events.append({"type": "tool_result", "app": app, "tool": tool, "ok": not is_error})
@@ -401,23 +495,29 @@ def make_worker_node(deps, role: str):
                 "messages": temp["messages"],
                 "approved_call_ids": approved_ids,
                 "pending_action": None,
+                "evidence": evidence,
                 "events": events,
             }
 
-        # 2. No unanswered tool call -> invoke role-scoped LLM once.
+        # 2. No unanswered tool call -> invoke role-scoped LLM once with compact higher->lower brief.
         sys_parts = [ROLE_PROMPTS[role]]
+        if state.get("requirement_brief"):
+            sys_parts.append(f"Requirement brief:\n{state['requirement_brief']}")
+        elif state.get("task_goal"):
+            sys_parts.append(f"Current task goal: {state['task_goal']}")
+        if state.get("repo_slug"):
+            sys_parts.append(f"Target workspace repo slug: {state['repo_slug']}")
         if state.get("memory_context"):
             sys_parts.append(state["memory_context"])
-        if state.get("task_goal"):
-            sys_parts.append(f"Current task goal: {state['task_goal']}")
         tools = _tools_for_role(deps.hub, role)
-        max_tokens = 220 if role == "voice_concierge" else 1200
+        max_tokens = 220 if role == "voice_concierge" else 1400
 
         # Final safety clamp so prompt + history never breaches context floor.
         sys_text = "\n\n".join(sys_parts)
         if estimate_tokens(sys_text) > 6500:
             sys_text, _ = truncate_to_tokens(sys_text, 6500)
 
+        llm_calls = int(state.get("llm_call_count", 0)) + 1
         llm_res = await deps.llm.chat_routed(
             [{"role": "system", "content": sys_text}, *messages],
             tools,
@@ -434,6 +534,7 @@ def make_worker_node(deps, role: str):
             messages.append(msg)
             return {
                 "step_count": step,
+                "llm_call_count": llm_calls,
                 "active_role": role,
                 "next_role": role,
                 "messages": messages,
@@ -444,10 +545,37 @@ def make_worker_node(deps, role: str):
         msg["content"] = reply_text
         messages.append(msg)
 
+        evidence = dict(state.get("evidence") or {})
+        verdict = "DONE"
+        if role == "qa_reviewer":
+            verdict = "QA_FAIL" if "QA_FAIL" in reply_text.upper() else "QA_PASS"
+            evidence["qa_verdict"] = verdict
+            if task_id and hasattr(deps.store, "update_task_status"):
+                await deps.store.update_task_status(task_id, "running", evidence_patch={"qa_verdict": verdict})
+
+        # Save durable work report (markdown + Postgres + RAG memory) and update child task row.
+        child_id = (state.get("child_task_ids") or {}).get(role)
+        if role != "voice_concierge":
+            await record_work_report(
+                deps.store, deps.settings.workspaces_root,
+                user_id=user_id, task_id=task_id,
+                project_key=state.get("project_key", "global"),
+                agent_role=role, stage=state.get("stage", role), verdict=verdict,
+                title=f"{role} report: {state.get('task_goal', '')[:80]}",
+                summary=reply_text[:1800],
+            )
+            if child_id and hasattr(deps.store, "update_task_status"):
+                await deps.store.update_task_status(
+                    child_id, "blocked" if verdict == "QA_FAIL" else "done",
+                    owner_role=role, evidence_patch=evidence,
+                )
+
         updates: dict[str, Any] = {
             "step_count": step,
+            "llm_call_count": llm_calls,
             "active_role": role,
             "messages": messages,
+            "evidence": evidence,
             "final_reply": reply_text,
             "handoff_note": f"{role}: {reply_text[:400]}",
             "last_model_routed": llm_res.routed_via or llm_res.model_requested,
@@ -455,12 +583,18 @@ def make_worker_node(deps, role: str):
         if role == "voice_concierge":
             updates["next_role"] = "done"
         elif role == "coder":
+            needs_prev = bool((state.get("work_order") or {}).get("needs_preview"))
+            updates["next_role"] = "devops_deployer" if (needs_prev and not evidence.get("preview_url")) else "qa_reviewer"
+            updates["stage"] = "deploying" if updates["next_role"] == "devops_deployer" else "qa"
+        elif role == "devops_deployer":
             updates["next_role"] = "qa_reviewer"
+            updates["stage"] = "qa"
         elif role == "qa_reviewer":
-            if "QA_FAIL" in reply_text.upper():
+            if verdict == "QA_FAIL":
                 bounces = int(state.get("qa_bounces", 0)) + 1
                 updates["qa_bounces"] = bounces
                 updates["next_role"] = "pm_supervisor" if bounces > getattr(deps.settings, "max_qa_bounces", 2) else "coder"
+                updates["stage"] = "coding" if updates["next_role"] == "coder" else "blocked"
             else:
                 updates["next_role"] = "pm_supervisor"
         else:

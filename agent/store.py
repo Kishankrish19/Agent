@@ -15,6 +15,7 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .embeddings import embed_text_async, rrf_fuse, vector_literal
 from .observability import redact_dict
 
 log = logging.getLogger("agent.store")
@@ -401,7 +402,7 @@ class PostgresStore(BaseStore):
                     ),
                 )
 
-    # --- tasks & shared memory (ready for Phase C) ---------------------------
+    # --- tasks & shared memory (Phase C + Phase F) ---------------------------
     async def create_task(
         self,
         *,
@@ -411,10 +412,14 @@ class PostgresStore(BaseStore):
         session_id: str | None = None,
         parent_task_id: str | None = None,
         depends_on: list[str] | None = None,
-        owner_role: str = "supervisor",
+        owner_role: str = "ceo",
         priority: int = 5,
         repo_path: str | None = None,
         branch: str | None = None,
+        stage: str = "intake",
+        callback_on_complete: bool = True,
+        evidence_json: dict[str, Any] | None = None,
+        meta_json: dict[str, Any] | None = None,
     ) -> str:
         from psycopg.types.json import Jsonb
 
@@ -424,8 +429,9 @@ class PostgresStore(BaseStore):
                     """
                     INSERT INTO tasks (
                         user_id, session_id, parent_task_id, depends_on, title,
-                        description, owner_role, priority, repo_path, branch
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        description, owner_role, priority, repo_path, branch,
+                        stage, callback_on_complete, evidence_json, meta_json
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     RETURNING id
                     """,
                     (
@@ -439,6 +445,10 @@ class PostgresStore(BaseStore):
                         priority,
                         repo_path,
                         branch,
+                        stage,
+                        bool(callback_on_complete),
+                        Jsonb(evidence_json or {}),
+                        Jsonb(meta_json or {}),
                     ),
                 )
                 return (await cur.fetchone())[0]
@@ -453,19 +463,65 @@ class PostgresStore(BaseStore):
         content: str,
         pinned: bool = False,
         source_task_id: str | None = None,
+        embedding: list[float] | None = None,
     ) -> str:
+        vec = embedding if embedding is not None else await embed_text_async(f"{title}\n{content}")
+        vec_lit = vector_literal(vec)
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
                     INSERT INTO shared_memories (
-                        user_id, project_key, kind, title, content, pinned, source_task_id
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s)
+                        user_id, project_key, kind, title, content, pinned, source_task_id, embedding
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::vector)
                     RETURNING id
                     """,
-                    (user_id, project_key, kind, title, content, pinned, source_task_id),
+                    (user_id, project_key, kind, title, content, pinned, source_task_id, vec_lit),
                 )
                 return (await cur.fetchone())[0]
+
+    async def hybrid_search_memories(
+        self, user_id: str, query: str, project_key: str | None = None, limit: int = 8
+    ) -> list[dict]:
+        """Hybrid FTS + pgvector cosine search fused with Reciprocal Rank Fusion (RRF)."""
+        q = (query or "").strip()
+        if not q:
+            return await self.list_memories(user_id, project_key=project_key, limit=limit)
+        fts_rows = await self.search_memories(user_id, q, project_key=project_key, limit=max(limit, 8))
+        vec = await embed_text_async(q)
+        vec_lit = vector_literal(vec)
+        if not vec_lit:
+            return fts_rows[:limit]
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                if project_key:
+                    await cur.execute(
+                        """
+                        SELECT id, project_key, kind, title, content, pinned
+                        FROM shared_memories
+                        WHERE user_id = %s AND project_key IN (%s, 'global')
+                          AND embedding IS NOT NULL
+                        ORDER BY embedding <=> %s::vector ASC
+                        LIMIT %s
+                        """,
+                        (user_id, project_key, vec_lit, max(limit, 8)),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT id, project_key, kind, title, content, pinned
+                        FROM shared_memories
+                        WHERE user_id = %s AND embedding IS NOT NULL
+                        ORDER BY embedding <=> %s::vector ASC
+                        LIMIT %s
+                        """,
+                        (user_id, vec_lit, max(limit, 8)),
+                    )
+                vec_rows = [
+                    {"id": r[0], "project_key": r[1], "kind": r[2], "title": r[3], "content": r[4], "pinned": r[5]}
+                    for r in await cur.fetchall()
+                ]
+        return rrf_fuse(fts_rows, vec_rows, limit=limit)
 
     async def search_memories(self, user_id: str, query: str, project_key: str | None = None, limit: int = 8) -> list[dict]:
         async with self._pool.connection() as conn:
@@ -779,7 +835,7 @@ class PostgresStore(BaseStore):
                     SELECT id, project_key, kind, title, content, pinned
                     FROM shared_memories
                     WHERE user_id = %s AND project_key IN (%s, 'global') AND pinned = TRUE
-                      AND kind IN ('preference', 'invariant')
+                      AND kind IN ('preference', 'invariant', 'pa_note')
                     ORDER BY updated_at DESC LIMIT 12
                     """,
                     (user_id, project_key),
@@ -850,10 +906,31 @@ class PostgresStore(BaseStore):
                         """,
                         (user_id, project_key, query, query),
                     )
-                    fts_hits = [
+                    fts_only = [
                         {"id": r[0], "project_key": r[1], "kind": r[2], "title": r[3], "content": r[4], "pinned": r[5]}
                         for r in await cur.fetchall()
                     ]
+                    vec = await embed_text_async(query)
+                    vec_lit = vector_literal(vec)
+                    if vec_lit:
+                        await cur.execute(
+                            """
+                            SELECT id, project_key, kind, title, content, pinned
+                            FROM shared_memories
+                            WHERE user_id = %s AND project_key IN (%s, 'global')
+                              AND embedding IS NOT NULL
+                            ORDER BY embedding <=> %s::vector ASC
+                            LIMIT 6
+                            """,
+                            (user_id, project_key, vec_lit),
+                        )
+                        vec_rows = [
+                            {"id": r[0], "project_key": r[1], "kind": r[2], "title": r[3], "content": r[4], "pinned": r[5]}
+                            for r in await cur.fetchall()
+                        ]
+                        fts_hits = rrf_fuse(fts_only, vec_rows, limit=6)
+                    else:
+                        fts_hits = fts_only
         return {
             "pinned": pinned,
             "briefs": briefs,
@@ -893,31 +970,30 @@ class PostgresStore(BaseStore):
             for r in rows
         ]
 
-    async def list_tasks(self, user_id: str, status: str | None = None, limit: int = 50) -> list[dict]:
+    async def list_tasks(
+        self, user_id: str, status: str | None = None, *, parent_only: bool = False, limit: int = 50
+    ) -> list[dict]:
+        clauses = ["user_id = %s"]
+        params: list[Any] = [user_id]
+        if status:
+            clauses.append("status = %s")
+            params.append(status)
+        if parent_only:
+            clauses.append("parent_task_id IS NULL")
+        params.append(limit)
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
-                if status:
-                    await cur.execute(
-                        """
-                        SELECT id, session_id, parent_task_id, depends_on, title, description,
-                               owner_role, status, priority, repo_path, branch, blocker_reason,
-                               artifact_refs, created_at, updated_at
-                        FROM tasks WHERE user_id = %s AND status = %s
-                        ORDER BY priority ASC, created_at DESC LIMIT %s
-                        """,
-                        (user_id, status, limit),
-                    )
-                else:
-                    await cur.execute(
-                        """
-                        SELECT id, session_id, parent_task_id, depends_on, title, description,
-                               owner_role, status, priority, repo_path, branch, blocker_reason,
-                               artifact_refs, created_at, updated_at
-                        FROM tasks WHERE user_id = %s
-                        ORDER BY priority ASC, created_at DESC LIMIT %s
-                        """,
-                        (user_id, limit),
-                    )
+                await cur.execute(
+                    f"""
+                    SELECT id, session_id, parent_task_id, depends_on, title, description,
+                           owner_role, status, priority, repo_path, branch, blocker_reason,
+                           artifact_refs, created_at, updated_at,
+                           stage, callback_on_complete, evidence_json, meta_json
+                    FROM tasks WHERE {' AND '.join(clauses)}
+                    ORDER BY priority ASC, created_at DESC LIMIT %s
+                    """,
+                    params,
+                )
                 rows = await cur.fetchall()
         return [self._task_row(r) for r in rows]
 
@@ -930,6 +1006,10 @@ class PostgresStore(BaseStore):
             "artifact_refs": r[12] or [],
             "created_at": r[13].isoformat() if r[13] else None,
             "updated_at": r[14].isoformat() if r[14] else None,
+            "stage": r[15] if len(r) > 15 and r[15] else "intake",
+            "callback_on_complete": bool(r[16]) if len(r) > 16 else True,
+            "evidence_json": (r[17] or {}) if len(r) > 17 else {},
+            "meta_json": (r[18] or {}) if len(r) > 18 else {},
         }
 
     async def get_task(self, user_id: str, task_id: str) -> dict | None:
@@ -939,7 +1019,8 @@ class PostgresStore(BaseStore):
                     """
                     SELECT id, session_id, parent_task_id, depends_on, title, description,
                            owner_role, status, priority, repo_path, branch, blocker_reason,
-                           artifact_refs, created_at, updated_at
+                           artifact_refs, created_at, updated_at,
+                           stage, callback_on_complete, evidence_json, meta_json
                     FROM tasks WHERE id = %s AND user_id = %s
                     """,
                     (task_id, user_id),
@@ -951,7 +1032,7 @@ class PostgresStore(BaseStore):
                 await cur.execute(
                     """
                     SELECT id, event_type, actor_role, payload, trace_id, created_at
-                    FROM task_events WHERE task_id = %s ORDER BY created_at ASC LIMIT 100
+                    FROM task_events WHERE task_id = %s ORDER BY created_at ASC LIMIT 120
                     """,
                     (task_id,),
                 )
@@ -963,17 +1044,61 @@ class PostgresStore(BaseStore):
                     }
                     for e in await cur.fetchall()
                 ]
+                await cur.execute(
+                    """
+                    SELECT id, session_id, parent_task_id, depends_on, title, description,
+                           owner_role, status, priority, repo_path, branch, blocker_reason,
+                           artifact_refs, created_at, updated_at,
+                           stage, callback_on_complete, evidence_json, meta_json
+                    FROM tasks WHERE parent_task_id = %s AND user_id = %s ORDER BY created_at ASC
+                    """,
+                    (task_id, user_id),
+                )
+                task["children"] = [self._task_row(c) for c in await cur.fetchall()]
+                await cur.execute(
+                    """
+                    SELECT id, agent_role, stage, verdict, title, summary, markdown_path, created_at
+                    FROM work_reports WHERE task_id = %s AND user_id = %s ORDER BY created_at ASC
+                    """,
+                    (task_id, user_id),
+                )
+                task["reports"] = [
+                    {
+                        "id": rep[0], "agent_role": rep[1], "stage": rep[2], "verdict": rep[3],
+                        "title": rep[4], "summary": rep[5], "markdown_path": rep[6],
+                        "created_at": rep[7].isoformat() if rep[7] else None,
+                    }
+                    for rep in await cur.fetchall()
+                ]
+                await cur.execute(
+                    """
+                    SELECT id, from_role, to_role, round_num, kind, question, evidence_json,
+                           decision, resolution, created_at, resolved_at
+                    FROM escalation_tickets WHERE task_id = %s AND user_id = %s ORDER BY created_at ASC
+                    """,
+                    (task_id, user_id),
+                )
+                task["escalations"] = [
+                    {
+                        "id": ex[0], "from_role": ex[1], "to_role": ex[2], "round_num": ex[3],
+                        "kind": ex[4], "question": ex[5], "evidence_json": ex[6] or {},
+                        "decision": ex[7], "resolution": ex[8] or "",
+                        "created_at": ex[9].isoformat() if ex[9] else None,
+                        "resolved_at": ex[10].isoformat() if ex[10] else None,
+                    }
+                    for ex in await cur.fetchall()
+                ]
                 return task
 
     async def claim_next_task(self) -> dict | None:
-        """Atomically claim one queued task using SELECT ... FOR UPDATE SKIP LOCKED."""
+        """Atomically claim one queued parent task using SELECT ... FOR UPDATE SKIP LOCKED."""
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
                     WITH candidate AS (
                         SELECT id FROM tasks
-                        WHERE status = 'queued'
+                        WHERE status = 'queued' AND parent_task_id IS NULL
                         ORDER BY priority ASC, created_at ASC
                         FOR UPDATE SKIP LOCKED
                         LIMIT 1
@@ -985,14 +1110,15 @@ class PostgresStore(BaseStore):
                     RETURNING t.id, t.session_id, t.parent_task_id, t.depends_on, t.title,
                               t.description, t.owner_role, t.status, t.priority, t.repo_path,
                               t.branch, t.blocker_reason, t.artifact_refs, t.created_at,
-                              t.updated_at, t.user_id
+                              t.updated_at, t.stage, t.callback_on_complete,
+                              t.evidence_json, t.meta_json, t.user_id
                     """
                 )
                 row = await cur.fetchone()
                 if not row:
                     return None
-                task = self._task_row(row[:15])
-                task["user_id"] = row[15]
+                task = self._task_row(row[:19])
+                task["user_id"] = row[19]
                 return task
 
     async def update_task_status(
@@ -1004,7 +1130,11 @@ class PostgresStore(BaseStore):
         owner_role: str | None = None,
         blocker_reason: str | None = None,
         branch: str | None = None,
+        stage: str | None = None,
+        evidence_patch: dict[str, Any] | None = None,
     ) -> None:
+        from psycopg.types.json import Jsonb
+
         sets = ["status = %s", "updated_at = NOW()"]
         params: list[Any] = [status]
         if owner_role is not None:
@@ -1016,6 +1146,12 @@ class PostgresStore(BaseStore):
         if branch is not None:
             sets.append("branch = %s")
             params.append(branch)
+        if stage is not None:
+            sets.append("stage = %s")
+            params.append(stage)
+        if evidence_patch:
+            sets.append("evidence_json = COALESCE(evidence_json, '{}'::jsonb) || %s::jsonb")
+            params.append(Jsonb(redact_dict(evidence_patch)))
         where = "id = %s"
         params.append(task_id)
         if user_id is not None:
@@ -1024,6 +1160,322 @@ class PostgresStore(BaseStore):
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE {where}", params)
+
+    # --- Phase F: work reports, escalation tickets, previews, call history ---
+    async def add_work_report(
+        self,
+        *,
+        user_id: str,
+        task_id: str | None,
+        project_key: str,
+        agent_role: str,
+        stage: str,
+        verdict: str,
+        title: str,
+        summary: str,
+        markdown_path: str | None = None,
+        also_embed_memory: bool = True,
+    ) -> str:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO work_reports (
+                        user_id, task_id, project_key, agent_role, stage,
+                        verdict, title, summary, markdown_path
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    RETURNING id
+                    """,
+                    (user_id, task_id, project_key, agent_role, stage, verdict, title, summary, markdown_path),
+                )
+                rep_id = (await cur.fetchone())[0]
+        if also_embed_memory:
+            try:
+                await self.upsert_memory(
+                    user_id=user_id,
+                    project_key=project_key,
+                    kind="report",
+                    title=f"[{agent_role}/{verdict}] {title}"[:180],
+                    content=summary[:1200],
+                    pinned=False,
+                    source_task_id=task_id,
+                )
+            except Exception as exc:
+                log.warning("Failed to embed work report memory: %s", type(exc).__name__)
+        return rep_id
+
+    async def list_work_reports(
+        self, user_id: str, *, task_id: str | None = None, project_key: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        clauses = ["user_id = %s"]
+        params: list[Any] = [user_id]
+        if task_id:
+            clauses.append("task_id = %s")
+            params.append(task_id)
+        if project_key:
+            clauses.append("project_key = %s")
+            params.append(project_key)
+        params.append(limit)
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"""
+                    SELECT id, task_id, project_key, agent_role, stage, verdict,
+                           title, summary, markdown_path, created_at
+                    FROM work_reports WHERE {' AND '.join(clauses)}
+                    ORDER BY created_at DESC LIMIT %s
+                    """,
+                    params,
+                )
+                rows = await cur.fetchall()
+        return [
+            {
+                "id": r[0], "task_id": r[1], "project_key": r[2], "agent_role": r[3],
+                "stage": r[4], "verdict": r[5], "title": r[6], "summary": r[7],
+                "markdown_path": r[8], "created_at": r[9].isoformat() if r[9] else None,
+            }
+            for r in rows
+        ]
+
+    async def create_escalation(
+        self,
+        *,
+        user_id: str,
+        task_id: str | None,
+        from_role: str,
+        to_role: str,
+        kind: str,
+        question: str,
+        round_num: int = 1,
+        evidence_json: dict[str, Any] | None = None,
+    ) -> str:
+        from psycopg.types.json import Jsonb
+
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO escalation_tickets (
+                        user_id, task_id, from_role, to_role, round_num, kind, question, evidence_json
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                    RETURNING id
+                    """,
+                    (
+                        user_id, task_id, from_role, to_role, int(round_num),
+                        kind, question[:1500], Jsonb(redact_dict(evidence_json)),
+                    ),
+                )
+                return (await cur.fetchone())[0]
+
+    async def resolve_escalation(
+        self, esc_id: str, *, decision: str, resolution: str, user_id: str | None = None
+    ) -> None:
+        where = "id = %s"
+        params: list[Any] = [decision, resolution[:1500], esc_id]
+        if user_id:
+            where += " AND user_id = %s"
+            params.append(user_id)
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"UPDATE escalation_tickets SET decision = %s, resolution = %s, resolved_at = NOW() WHERE {where}",
+                    params,
+                )
+
+    async def list_escalations(
+        self, user_id: str, *, task_id: str | None = None, decision: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        clauses = ["user_id = %s"]
+        params: list[Any] = [user_id]
+        if task_id:
+            clauses.append("task_id = %s")
+            params.append(task_id)
+        if decision:
+            clauses.append("decision = %s")
+            params.append(decision)
+        params.append(limit)
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"""
+                    SELECT id, task_id, from_role, to_role, round_num, kind, question,
+                           evidence_json, decision, resolution, created_at, resolved_at
+                    FROM escalation_tickets WHERE {' AND '.join(clauses)}
+                    ORDER BY created_at DESC LIMIT %s
+                    """,
+                    params,
+                )
+                rows = await cur.fetchall()
+        return [
+            {
+                "id": r[0], "task_id": r[1], "from_role": r[2], "to_role": r[3],
+                "round_num": r[4], "kind": r[5], "question": r[6], "evidence_json": r[7] or {},
+                "decision": r[8], "resolution": r[9] or "",
+                "created_at": r[10].isoformat() if r[10] else None,
+                "resolved_at": r[11].isoformat() if r[11] else None,
+            }
+            for r in rows
+        ]
+
+    async def upsert_preview(
+        self,
+        *,
+        slug: str,
+        user_id: str,
+        task_id: str | None,
+        mode: str,
+        port: int | None,
+        pid: int | None,
+        entry_dir: str,
+        command: str | None,
+        access_token_sha256: str | None,
+        public_url: str,
+        github_url: str | None = None,
+        status: str = "active",
+        expires_at=None,
+    ) -> None:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO app_previews (
+                        slug, user_id, task_id, mode, port, pid, entry_dir, command,
+                        access_token_sha256, public_url, github_url, status, expires_at, updated_at
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+                    ON CONFLICT (slug) DO UPDATE SET
+                        mode = EXCLUDED.mode,
+                        port = EXCLUDED.port,
+                        pid = EXCLUDED.pid,
+                        entry_dir = EXCLUDED.entry_dir,
+                        command = EXCLUDED.command,
+                        access_token_sha256 = EXCLUDED.access_token_sha256,
+                        public_url = EXCLUDED.public_url,
+                        github_url = COALESCE(EXCLUDED.github_url, app_previews.github_url),
+                        status = EXCLUDED.status,
+                        expires_at = EXCLUDED.expires_at,
+                        updated_at = NOW()
+                    """,
+                    (
+                        slug, user_id, task_id, mode, port, pid, entry_dir, command,
+                        access_token_sha256, public_url, github_url, status, expires_at,
+                    ),
+                )
+
+    async def get_preview(self, slug: str, user_id: str | None = None) -> dict[str, Any] | None:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                if user_id:
+                    await cur.execute(
+                        """
+                        SELECT slug, user_id, task_id, mode, port, pid, entry_dir, command,
+                               access_token_sha256, public_url, github_url, status, expires_at,
+                               created_at, updated_at
+                        FROM app_previews WHERE slug = %s AND user_id = %s
+                        """,
+                        (slug, user_id),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT slug, user_id, task_id, mode, port, pid, entry_dir, command,
+                               access_token_sha256, public_url, github_url, status, expires_at,
+                               created_at, updated_at
+                        FROM app_previews WHERE slug = %s
+                        """,
+                        (slug,),
+                    )
+                r = await cur.fetchone()
+        if not r:
+            return None
+        return {
+            "slug": r[0], "user_id": r[1], "task_id": r[2], "mode": r[3],
+            "port": r[4], "pid": r[5], "entry_dir": r[6], "command": r[7],
+            "access_token_sha256": r[8], "public_url": r[9], "github_url": r[10],
+            "status": r[11],
+            "expires_at": r[12].isoformat() if r[12] else None,
+            "created_at": r[13].isoformat() if r[13] else None,
+            "updated_at": r[14].isoformat() if r[14] else None,
+        }
+
+    async def list_previews(self, user_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if user_id:
+            clauses.append("user_id = %s")
+            params.append(user_id)
+        if status:
+            clauses.append("status = %s")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"""
+                    SELECT slug, user_id, task_id, mode, port, pid, entry_dir,
+                           public_url, github_url, status, expires_at, created_at, updated_at
+                    FROM app_previews {where}
+                    ORDER BY updated_at DESC LIMIT 50
+                    """,
+                    params,
+                )
+                rows = await cur.fetchall()
+        return [
+            {
+                "slug": r[0], "user_id": r[1], "task_id": r[2], "mode": r[3],
+                "port": r[4], "pid": r[5], "entry_dir": r[6],
+                "public_url": r[7], "github_url": r[8], "status": r[9],
+                "expires_at": r[10].isoformat() if r[10] else None,
+                "created_at": r[11].isoformat() if r[11] else None,
+                "updated_at": r[12].isoformat() if r[12] else None,
+            }
+            for r in rows
+        ]
+
+    async def stop_preview_record(self, slug: str, status: str = "stopped") -> None:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE app_previews SET status = %s, pid = NULL, updated_at = NOW() WHERE slug = %s",
+                    (status, slug),
+                )
+
+    async def list_expired_previews(self) -> list[dict[str, Any]]:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT slug, port, pid, mode FROM app_previews
+                    WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= NOW()
+                    """
+                )
+                return [{"slug": r[0], "port": r[1], "pid": r[2], "mode": r[3]} for r in await cur.fetchall()]
+
+    async def list_callbacks(self, user_id: str, limit: int = 30) -> list[dict[str, Any]]:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT call_id, task_id, direction, reason, urgency, room_name,
+                           push_status, summary_preview, outcome, duration_sec,
+                           created_at, answered_at, ended_at
+                    FROM callback_audit_logs
+                    WHERE user_id = %s
+                    ORDER BY created_at DESC LIMIT %s
+                    """,
+                    (user_id, limit),
+                )
+                rows = await cur.fetchall()
+        return [
+            {
+                "call_id": r[0], "task_id": r[1], "direction": r[2], "reason": r[3],
+                "urgency": r[4], "room_name": r[5], "push_status": r[6],
+                "summary_preview": r[7] or "", "outcome": r[8], "duration_sec": r[9],
+                "created_at": r[10].isoformat() if r[10] else None,
+                "answered_at": r[11].isoformat() if r[11] else None,
+                "ended_at": r[12].isoformat() if r[12] else None,
+            }
+            for r in rows
+        ]
 
     async def add_task_event(
         self, task_id: str, event_type: str, actor_role: str, payload: dict | None = None, trace_id: str | None = None

@@ -224,6 +224,7 @@ class CallbackDispatcher:
                     "reason": reason,
                     "urgency": urgency,
                     "summary": summary,
+                    "preview_url": fields.get("preview_url", ""),
                     "expires_at": expires_epoch,
                     "turn_epoch": 0,
                 },

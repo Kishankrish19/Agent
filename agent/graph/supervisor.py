@@ -61,6 +61,7 @@ def parse_supervisor_decision(raw_text: str) -> dict[str, str]:
     if obj is None:
         return {
             "next": "done",
+            "brief": "",
             "reply": text or "Task update complete.",
             "reason": "fallback_non_json",
             "callback_urgency": "none",
@@ -337,7 +338,7 @@ def make_supervisor_node(deps):
             "handoff_note": decision["reason"],
             "last_model_routed": res.routed_via or res.model_requested,
         }
-        if decision["brief"]:
+        if decision.get("brief"):
             updates["requirement_brief"] = decision["brief"]
         if target in ("done", "blocked"):
             updates["final_reply"] = decision["reply"] or state.get("final_reply") or "Done."

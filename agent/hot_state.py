@@ -38,6 +38,19 @@ end
 return 0
 """
 
+# Atomically compare-and-swap call state against an allowed CSV set (prevents /answer, /decline, timeout races).
+_TRANSITION_CALL_STATE_LUA = """
+local cur = redis.call('HGET', KEYS[1], 'state') or ''
+for allowed in string.gmatch(ARGV[1], '([^,]+)') do
+  if cur == allowed then
+    redis.call('HSET', KEYS[1], 'state', ARGV[2], 'updated_at', ARGV[3])
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
+    return 1
+  end
+end
+return 0
+"""
+
 
 class HotState:
     def __init__(self, redis_url: str, max_connections: int = 20):
@@ -46,6 +59,7 @@ class HotState:
         self._client: aioredis.Redis | None = None
         self._bump_epoch_script = None
         self._release_lock_script = None
+        self._transition_state_script = None
 
     @property
     def client(self) -> aioredis.Redis:
@@ -63,6 +77,7 @@ class HotState:
         )
         self._bump_epoch_script = self._client.register_script(_BUMP_EPOCH_AND_BARGE_IN_LUA)
         self._release_lock_script = self._client.register_script(_RELEASE_LOCK_IF_OWNER_LUA)
+        self._transition_state_script = self._client.register_script(_TRANSITION_CALL_STATE_LUA)
         await self._client.ping()
         await self.ensure_callback_group()
         log.info("Redis hot state connected")
@@ -110,6 +125,20 @@ class HotState:
 
     async def get_call_state(self, call_id: str) -> dict[str, str]:
         return await self.client.hgetall(self._state_key(call_id))
+
+    async def transition_call_state(
+        self,
+        call_id: str,
+        allowed_from: tuple[str, ...],
+        new_state: str,
+        ttl: int = CALL_STATE_TTL_SEC,
+    ) -> bool:
+        """Atomically transition call:state:{call_id}.state only if current state is allowed."""
+        ok = await self._transition_state_script(
+            keys=[self._state_key(call_id)],
+            args=[",".join(allowed_from), new_state, f"{time.time():.6f}", str(ttl)],
+        )
+        return bool(ok)
 
     async def get_turn_epoch(self, call_id: str) -> int:
         raw = await self.client.get(self._epoch_key(call_id))

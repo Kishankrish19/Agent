@@ -154,6 +154,17 @@ class CallTokenIn(BaseModel):
     room_name: str | None = None
 
 
+class PushTokenIn(BaseModel):
+    platform: str = Field(pattern="^android$")
+    device_id: str = Field(min_length=1, max_length=120)
+    push_token: str = Field(min_length=16, max_length=4096)
+    device_label: str = Field(default="", max_length=120)
+
+
+class CallDeclineIn(BaseModel):
+    reason: str = Field(default="dismiss", max_length=120)
+
+
 # --- running the legacy agent ------------------------------------------------
 async def run_agent(
     request: Request,
@@ -693,6 +704,149 @@ async def hangup_call(call_id: str, request: Request, user: str = Depends(curren
     return {"call_id": call_id, "status": "ended"}
 
 
+# --- Phase E endpoints: Android FCM devices & autonomous call answer/decline -
+@app.post("/v1/devices/push-token")
+async def register_push_token(body: PushTokenIn, request: Request, user: str = Depends(current_user)):
+    store = request.app.state.store
+    if not hasattr(store, "upsert_device_token"):
+        raise HTTPException(501, "Device tokens require STORAGE_BACKEND=postgres")
+    return await store.upsert_device_token(
+        user_id=user,
+        device_id=body.device_id,
+        platform=body.platform,
+        push_token=body.push_token,
+        device_label=body.device_label,
+    )
+
+
+@app.get("/v1/devices")
+async def list_devices(request: Request, user: str = Depends(current_user)):
+    store = request.app.state.store
+    if not hasattr(store, "list_devices"):
+        raise HTTPException(501, "Device tokens require STORAGE_BACKEND=postgres")
+    return await store.list_devices(user)
+
+
+@app.delete("/v1/devices/{device_id}", status_code=204)
+async def revoke_device(device_id: str, request: Request, user: str = Depends(current_user)):
+    store = request.app.state.store
+    if not hasattr(store, "revoke_device"):
+        raise HTTPException(501, "Device tokens require STORAGE_BACKEND=postgres")
+    await store.revoke_device(user, device_id)
+
+
+@app.post("/v1/devices/heartbeat")
+async def device_heartbeat(request: Request, user: str = Depends(current_user)):
+    if request.app.state.hot_state is None:
+        raise HTTPException(503, "Redis hot state unavailable")
+    await request.app.state.hot_state.set_mobile_presence(user, "foreground")
+    return {"ok": True}
+
+
+@app.post("/v1/calls/{call_id}/answer")
+async def answer_call_endpoint(call_id: str, request: Request, user: str = Depends(current_user)):
+    _require_livekit()
+    import time
+    from datetime import timedelta
+
+    from livekit.api import AccessToken, VideoGrants
+
+    if request.app.state.hot_state is None:
+        raise HTTPException(503, "Redis hot state unavailable")
+    hs = request.app.state.hot_state
+    store = request.app.state.store
+    state = await hs.get_call_state(call_id)
+    if not state or state.get("user_id") != user:
+        raise HTTPException(404, "No such call")
+
+    expires_raw = state.get("expires_at")
+    if expires_raw and time.time() > float(expires_raw):
+        await hs.transition_call_state(call_id, ("ringing", "joined"), "timeout")
+        if hasattr(store, "mark_callback_timeout"):
+            await store.mark_callback_timeout(call_id)
+        raise HTTPException(410, "Call expired")
+
+    # Atomic CAS prevents /answer, /decline, and ring-timeout reaper races.
+    won = await hs.transition_call_state(call_id, ("ringing", "joined"), "answered")
+    if not won:
+        cur = state.get("state", "ended")
+        raise HTTPException(410 if cur == "timeout" else 409, f"Call cannot be answered (state={cur})")
+
+    if hasattr(store, "mark_callback_answered"):
+        pg_won = await store.mark_callback_answered(user, call_id)
+        if not pg_won:
+            raise HTTPException(409, "Call state already finalized")
+
+    await hs.client.zrem("callbacks:ringing_deadlines", call_id)
+    turn_epoch = await hs.bump_epoch_and_mark_barge_in(call_id, "answer")
+    room_name = state["room"]
+    session_id = state.get("session_id") or call_id
+    token = (
+        AccessToken(settings.livekit_api_key, settings.livekit_api_secret)
+        .with_identity(f"mobile-{user}")
+        .with_name(user)
+        .with_ttl(timedelta(minutes=15))
+        .with_grants(
+            VideoGrants(
+                room_join=True,
+                room=room_name,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+            )
+        )
+        .to_jwt()
+    )
+    return {
+        "call_id": call_id,
+        "room": room_name,
+        "session_id": session_id,
+        "url": settings.livekit_public_url,
+        "token": token,
+        "turn_epoch": turn_epoch,
+        "reason": state.get("reason", ""),
+        "summary": state.get("summary", ""),
+        "ice_servers": [
+            {"urls": [f"stun:{settings.turn_domain}:3478"]},
+            {"urls": [f"turns:{settings.turn_domain}:5349?transport=tcp"]},
+        ],
+    }
+
+
+@app.post("/v1/calls/{call_id}/decline")
+async def decline_call_endpoint(call_id: str, body: CallDeclineIn, request: Request, user: str = Depends(current_user)):
+    _require_livekit()
+    if request.app.state.hot_state is None:
+        raise HTTPException(503, "Redis hot state unavailable")
+    hs = request.app.state.hot_state
+    store = request.app.state.store
+    state = await hs.get_call_state(call_id)
+    if not state or state.get("user_id") != user:
+        raise HTTPException(404, "No such call")
+
+    won = await hs.transition_call_state(call_id, ("ringing", "joined"), "declined")
+    if not won:
+        cur = state.get("state", "ended")
+        raise HTTPException(410 if cur == "timeout" else 409, f"Call cannot be declined (state={cur})")
+
+    if hasattr(store, "mark_callback_declined"):
+        await store.mark_callback_declined(user, call_id, reason=body.reason)
+    await hs.client.zrem("callbacks:ringing_deadlines", call_id)
+
+    room_name = state.get("room", "")
+    if room_name:
+        from livekit.api import DeleteRoomRequest, LiveKitAPI
+
+        lk = LiveKitAPI(settings.livekit_url, settings.livekit_api_key, settings.livekit_api_secret)
+        try:
+            await lk.room.delete_room(DeleteRoomRequest(room=room_name))
+        except Exception as exc:
+            log.debug("delete_room on decline ignored: %s", type(exc).__name__)
+        finally:
+            await lk.aclose()
+    return {"call_id": call_id, "status": "declined"}
+
+
 @app.post("/v1/webhooks/livekit")
 async def livekit_webhook(request: Request):
     _require_livekit()
@@ -756,6 +910,12 @@ async def health_ready(request: Request):
                 checks["voice_worker"] = bool(await request.app.state.hot_state.client.exists("presence:voice_worker"))
             except Exception:
                 checks["voice_worker"] = False
+            try:
+                checks["callback_dispatcher"] = bool(
+                    await request.app.state.hot_state.client.exists("presence:callback_dispatcher")
+                )
+            except Exception:
+                checks["callback_dispatcher"] = False
     if settings.livekit_api_key:
         lk_url = settings.livekit_url.rstrip("/").replace("ws://", "http://").replace("wss://", "https://") + "/"
         try:

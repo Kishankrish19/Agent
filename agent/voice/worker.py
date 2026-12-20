@@ -90,6 +90,7 @@ class CallSession:
         llm: LLM,
         memory: MemoryInjector,
         tts: PiperTTS,
+        greeting_text: str = "",
     ):
         self.call_id = call_id
         self.room_name = room_name
@@ -101,6 +102,10 @@ class CallSession:
         self.llm = llm
         self.memory = memory
         self.tts = tts
+        self._greeting_text = (greeting_text or "").strip()
+        self._greeting_frames = None
+        self._greeting_stats = None
+        self._greeting_played = False
 
         self._room = None
         self._audio_source = None
@@ -343,8 +348,13 @@ class CallSession:
             if isinstance(msg, SttPartialIn) and topic == TOPIC_STREAM:
                 return
             if isinstance(msg, CallAcceptedIn):
-                await self.hot_state.set_call_state(self.call_id, {"state": "active"})
+                await self.hot_state.transition_call_state(
+                    self.call_id, ("ringing", "joined", "answered"), "active"
+                )
                 await self._send_ctrl("agent.state", turn_epoch=self._active_epoch, state="listening", model_tier="fast")
+                if self._greeting_text and not self._greeting_played:
+                    self._greeting_played = True
+                    self._turn_task = asyncio.create_task(self._play_greeting())
                 return
             if isinstance(msg, BargeInIn):
                 await self.handle_barge_in(msg.interrupting_utterance_id)
@@ -396,6 +406,39 @@ class CallSession:
             if isinstance(msg, CallHangupIn):
                 self._done.set()
 
+    async def _play_greeting(self) -> None:
+        from livekit import rtc
+
+        epoch = await self.hot_state.get_turn_epoch(self.call_id)
+        if not self._greeting_frames or not self._greeting_stats:
+            loop = asyncio.get_running_loop()
+            self._greeting_frames, self._greeting_stats = await loop.run_in_executor(
+                None, self.tts.synthesize_frames, self._greeting_text
+            )
+        self._active_epoch = epoch
+        self._active_chunk_id = 1
+        self._active_intended_text = self._greeting_text
+        self._active_total_audio_ms = self._greeting_stats.audio_ms
+        self._active_spoken_started_at = time.monotonic()
+        await self._send_ctrl("agent.state", turn_epoch=epoch, state="speaking", model_tier="fast")
+        await self._send_ctrl("tts.start", turn_epoch=epoch, chunk_id=1, text=self._greeting_text)
+        for pcm_frame in self._greeting_frames:
+            if await self.hot_state.get_turn_epoch(self.call_id) != epoch:
+                await self._clear_audio_queue()
+                raise asyncio.CancelledError()
+            if self._audio_source is not None:
+                lf = rtc.AudioFrame(
+                    data=pcm_frame.tobytes(),
+                    sample_rate=TARGET_SAMPLE_RATE,
+                    num_channels=1,
+                    samples_per_channel=FRAME_SAMPLES,
+                )
+                await self._audio_source.capture_frame(lf)
+            await asyncio.sleep(FRAME_MS / 1000.0 * 0.5)
+        await self._send_ctrl("tts.end", turn_epoch=epoch)
+        await self._send_ctrl("agent.state", turn_epoch=epoch, state="listening", model_tier="fast")
+        self._active_intended_text = ""
+
     async def run(self) -> None:
         from livekit import rtc
 
@@ -430,7 +473,20 @@ class CallSession:
             track,
             rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE),
         )
-        await self.hot_state.set_call_state(self.call_id, {"state": "joined", "room": self.room_name})
+        # Pre-synthesize autonomous callback greeting during ring time (0 ms post-answer latency).
+        if self._greeting_text:
+            loop = asyncio.get_running_loop()
+            try:
+                self._greeting_frames, self._greeting_stats = await loop.run_in_executor(
+                    None, self.tts.synthesize_frames, self._greeting_text
+                )
+                log.info("Pre-synthesized greeting call_id=%s audio=%.0fms", self.call_id, self._greeting_stats.audio_ms)
+            except Exception as exc:
+                log.warning("Greeting pre-synth failed: %s", type(exc).__name__)
+
+        # Never regress answered/declined/timeout/ended back to joined.
+        await self.hot_state.transition_call_state(self.call_id, ("ringing",), "joined")
+        await self.hot_state.set_call_state(self.call_id, {"worker_joined": "1", "room": self.room_name})
         log.info("Joined LiveKit room=%s call_id=%s", self.room_name, self.call_id)
         try:
             await self._done.wait()
@@ -535,6 +591,7 @@ async def run_voice_worker() -> None:
                     room_name = fields.get("room_name", "")
                     user_id = fields.get("user_id", "me")
                     session_id = fields.get("session_id") or f"call_{call_id}"
+                    greeting_text = fields.get("greeting_text", "")
                     if call_id and room_name and call_id not in active_calls:
                         cs = CallSession(
                             call_id=call_id,
@@ -547,6 +604,7 @@ async def run_voice_worker() -> None:
                             llm=llm,
                             memory=memory,
                             tts=tts,
+                            greeting_text=greeting_text,
                         )
                         active_calls[call_id] = asyncio.create_task(cs.run())
                     await hot_state.client.xack(CALL_JOIN_STREAM_KEY, CALL_JOIN_GROUP, entry_id)

@@ -505,17 +505,245 @@ class PostgresStore(BaseStore):
         self, *, user_id: str, platform: str, push_token: str, device_label: str = ""
     ) -> str:
         enc = self._fernet.encrypt(push_token.encode("utf-8"))
+        tok_hash = hashlib.sha256(push_token.encode("utf-8")).hexdigest()
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
-                    INSERT INTO device_tokens (user_id, platform, push_token_enc, device_label)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO device_tokens (user_id, platform, push_token_enc, device_label, token_sha256)
+                    VALUES (%s, %s, %s, %s, %s)
                     RETURNING id
                     """,
-                    (user_id, platform, bytes(enc), device_label),
+                    (user_id, platform, bytes(enc), device_label, tok_hash),
                 )
                 return (await cur.fetchone())[0]
+
+    async def upsert_device_token(
+        self,
+        *,
+        user_id: str,
+        device_id: str,
+        platform: str,
+        push_token: str,
+        device_label: str = "",
+    ) -> dict[str, Any]:
+        """Encrypt and upsert an Android FCM token, detecting rotation cleanly."""
+        enc = self._fernet.encrypt(push_token.encode("utf-8"))
+        tok_hash = hashlib.sha256(push_token.encode("utf-8")).hexdigest()
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT token_sha256, active FROM device_tokens WHERE user_id = %s AND device_id = %s",
+                    (user_id, device_id),
+                )
+                prev = await cur.fetchone()
+                rotated = bool(prev is not None and prev[0] and prev[0] != tok_hash)
+                await cur.execute(
+                    """
+                    INSERT INTO device_tokens (
+                        user_id, device_id, platform, push_token_enc, token_sha256,
+                        device_label, active, last_seen_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, TRUE, NOW(), NOW())
+                    ON CONFLICT (user_id, device_id) WHERE device_id IS NOT NULL
+                    DO UPDATE SET
+                        platform = EXCLUDED.platform,
+                        push_token_enc = EXCLUDED.push_token_enc,
+                        token_sha256 = EXCLUDED.token_sha256,
+                        device_label = EXCLUDED.device_label,
+                        active = TRUE,
+                        last_seen_at = NOW(),
+                        updated_at = NOW()
+                    """,
+                    (user_id, device_id, platform, bytes(enc), tok_hash, device_label),
+                )
+        return {"device_id": device_id, "platform": platform, "active": True, "rotated": rotated}
+
+    async def list_devices(self, user_id: str) -> list[dict[str, Any]]:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, device_id, platform, device_label, active, last_seen_at, updated_at
+                    FROM device_tokens WHERE user_id = %s
+                    ORDER BY updated_at DESC
+                    """,
+                    (user_id,),
+                )
+                rows = await cur.fetchall()
+        return [
+            {
+                "id": r[0],
+                "device_id": r[1],
+                "platform": r[2],
+                "device_label": r[3] or "",
+                "active": bool(r[4]),
+                "last_seen_at": r[5].isoformat() if r[5] else None,
+                "updated_at": r[6].isoformat() if r[6] else None,
+            }
+            for r in rows
+        ]
+
+    async def revoke_device(self, user_id: str, device_id: str) -> bool:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE device_tokens
+                    SET active = FALSE, push_token_enc = %s, token_sha256 = NULL, updated_at = NOW()
+                    WHERE user_id = %s AND device_id = %s
+                    """,
+                    (b"", user_id, device_id),
+                )
+                return bool(cur.rowcount)
+
+    async def get_active_fcm_tokens(self, user_id: str) -> list[dict[str, str]]:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT device_id, push_token_enc, token_sha256
+                    FROM device_tokens
+                    WHERE user_id = %s AND platform = 'android' AND active = TRUE
+                    """,
+                    (user_id,),
+                )
+                rows = await cur.fetchall()
+        out = []
+        for device_id, enc, tok_hash in rows:
+            if not enc:
+                continue
+            try:
+                tok = self._fernet.decrypt(bytes(enc)).decode("utf-8")
+            except InvalidToken:
+                continue
+            out.append({"device_id": device_id or "", "token": tok, "token_sha256": tok_hash or ""})
+        return out
+
+    async def deactivate_token_by_hash(self, token_sha256: str) -> int:
+        if not token_sha256:
+            return 0
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE device_tokens
+                    SET active = FALSE, push_token_enc = %s, updated_at = NOW()
+                    WHERE token_sha256 = %s AND active = TRUE
+                    """,
+                    (b"", token_sha256),
+                )
+                return cur.rowcount or 0
+
+    # --- Phase E: race-safe callback audit lifecycle -------------------------
+    async def log_callback_full(
+        self,
+        *,
+        call_id: str,
+        user_id: str,
+        direction: str,
+        reason: str,
+        room_name: str,
+        urgency: str = "normal",
+        task_id: str | None = None,
+        push_channel: str | None = None,
+        push_status: str | None = None,
+        summary_preview: str | None = None,
+        greeting_text: str | None = None,
+        ring_started_at=None,
+        expires_at=None,
+        outcome: str = "initiated",
+    ) -> None:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO callback_audit_logs (
+                        call_id, user_id, task_id, direction, reason, urgency,
+                        room_name, push_channel, push_status, summary_preview,
+                        greeting_text, ring_started_at, expires_at, outcome
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (call_id) DO NOTHING
+                    """,
+                    (
+                        call_id, user_id, task_id, direction, reason, urgency,
+                        room_name, push_channel, push_status, summary_preview,
+                        greeting_text, ring_started_at, expires_at, outcome,
+                    ),
+                )
+
+    async def get_callback(self, user_id: str, call_id: str) -> dict[str, Any] | None:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT call_id, room_name, reason, urgency, summary_preview,
+                           outcome, push_status, expires_at, task_id, greeting_text
+                    FROM callback_audit_logs WHERE call_id = %s AND user_id = %s
+                    """,
+                    (call_id, user_id),
+                )
+                r = await cur.fetchone()
+        if not r:
+            return None
+        return {
+            "call_id": r[0], "room_name": r[1], "reason": r[2], "urgency": r[3],
+            "summary_preview": r[4] or "", "outcome": r[5], "push_status": r[6],
+            "expires_at": r[7], "task_id": r[8], "greeting_text": r[9] or "",
+        }
+
+    async def mark_callback_push(
+        self, call_id: str, *, push_status: str, retry_count: int = 0, error_detail: str | None = None
+    ) -> None:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE callback_audit_logs
+                    SET push_status = %s, retry_count = %s, error_detail = %s
+                    WHERE call_id = %s
+                    """,
+                    (push_status, int(retry_count), (error_detail or "")[:400] or None, call_id),
+                )
+
+    async def mark_callback_answered(self, user_id: str, call_id: str) -> bool:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE callback_audit_logs
+                    SET answered_at = COALESCE(answered_at, NOW()), outcome = 'answered'
+                    WHERE call_id = %s AND user_id = %s AND outcome = 'initiated'
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    """,
+                    (call_id, user_id),
+                )
+                return bool(cur.rowcount)
+
+    async def mark_callback_declined(self, user_id: str, call_id: str, reason: str = "") -> bool:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE callback_audit_logs
+                    SET ended_at = NOW(), outcome = 'declined', decline_reason = %s
+                    WHERE call_id = %s AND user_id = %s AND outcome = 'initiated'
+                    """,
+                    ((reason or "")[:120] or None, call_id, user_id),
+                )
+                return bool(cur.rowcount)
+
+    async def mark_callback_timeout(self, call_id: str) -> bool:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE callback_audit_logs
+                    SET ended_at = NOW(), outcome = 'timeout'
+                    WHERE call_id = %s AND outcome = 'initiated'
+                    """,
+                    (call_id,),
+                )
+                return bool(cur.rowcount)
 
     # --- maintenance ---------------------------------------------------------
     async def prune_otel_spans(self, retention_days: int = 14) -> int:

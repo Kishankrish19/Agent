@@ -52,6 +52,15 @@ class Settings:
     turn_domain: str = "turn-agent.flicks.dpdns.org"
     piper_voice_model: Path = field(default_factory=lambda: ROOT / "data" / "voices" / "en_US-lessac-medium.onnx")
     piper_voice_config: Path = field(default_factory=lambda: ROOT / "data" / "voices" / "en_US-lessac-medium.onnx.json")
+    # Phase E: Android FCM wake-ring & autonomous callbacks
+    api_public_base_url: str = "https://api-agent.flicks.dpdns.org"
+    fcm_enabled: bool = False
+    fcm_project_id: str = ""
+    fcm_service_account_file: Path = field(default_factory=lambda: ROOT / "data" / "fcm-service-account.json")
+    max_callbacks_per_hour: int = 6
+    callback_dedupe_sec: int = 300
+    call_ring_timeout_sec: int = 45
+    quiet_hours_utc: str = ""
     max_llm_calls: int = 12      # per user message / worker micro-loop
     max_direct_tools: int = 25   # above this, tools are loaded app by app
 
@@ -139,6 +148,14 @@ def load_settings() -> Settings:
         turn_domain=os.environ.get("TURN_DOMAIN", "turn-agent.flicks.dpdns.org").strip(),
         piper_voice_model=_rel_path("PIPER_VOICE_MODEL", "data/voices/en_US-lessac-medium.onnx"),
         piper_voice_config=_rel_path("PIPER_VOICE_CONFIG", "data/voices/en_US-lessac-medium.onnx.json"),
+        api_public_base_url=os.environ.get("API_PUBLIC_BASE_URL", "https://api-agent.flicks.dpdns.org").strip().rstrip("/"),
+        fcm_enabled=os.environ.get("FCM_ENABLED", "false").strip().lower() == "true",
+        fcm_project_id=os.environ.get("FCM_PROJECT_ID", "").strip(),
+        fcm_service_account_file=_rel_path("FCM_SERVICE_ACCOUNT_FILE", "data/fcm-service-account.json"),
+        max_callbacks_per_hour=int(os.environ.get("MAX_CALLBACKS_PER_HOUR", "6")),
+        callback_dedupe_sec=int(os.environ.get("CALLBACK_DEDUPE_SEC", "300")),
+        call_ring_timeout_sec=int(os.environ.get("CALL_RING_TIMEOUT_SEC", "45")),
+        quiet_hours_utc=os.environ.get("QUIET_HOURS_UTC", "").strip(),
         max_direct_tools=int(os.environ.get("MAX_DIRECT_TOOLS", "25")),
     )
 

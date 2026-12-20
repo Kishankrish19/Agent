@@ -1,0 +1,20 @@
+[Unit]
+Description=Agent Hub Autonomous Callback Dispatcher (Android FCM)
+After=network-online.target docker.service agent-hub.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/agent-hub
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ubuntu/agent-hub/.venv/bin/python -m agent.callbacks.dispatcher
+Restart=always
+RestartSec=5
+Nice=2
+MemoryMax=256M
+CPUQuota=30%
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

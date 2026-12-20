@@ -204,16 +204,22 @@ async def test_live_dispatcher_devices_and_races() -> None:
             room_creator=fake_create, room_deleter=fake_delete,
         )
 
+        # Create real synthetic tasks so FK integrity is exercised accurately.
+        t_qh = await store.create_task(user_id=uid, title="Quiet hours task")
+        t_1 = await store.create_task(user_id=uid, title="Approval task")
+        t_2 = await store.create_task(user_id=uid, title="Blocker task 2")
+        t_3 = await store.create_task(user_id=uid, title="Blocker task 3")
+
         # Quiet hours suppresses normal, allows critical
         qh_res = await disp.process_event(
-            {"user_id": uid, "task_id": "t_qh", "reason": "task_completed", "urgency": "normal", "summary": "done"},
+            {"user_id": uid, "task_id": t_qh, "reason": "task_completed", "urgency": "normal", "summary": "done"},
             now_utc=_utc(23, 30),
         )
         ok("quiet hours suppresses overnight normal callback", qh_res["status"] == "suppressed_quiet_hours", str(qh_res))
 
         # Active daytime dispatch triggers UNREGISTERED cleanup
         r_unreg = await disp.process_event(
-            {"user_id": uid, "task_id": "t_1", "reason": "approval_required", "urgency": "high", "summary": "push"},
+            {"user_id": uid, "task_id": t_1, "reason": "approval_required", "urgency": "high", "summary": "push"},
             now_utc=_utc(12, 0),
         )
         created_calls.append(r_unreg["call_id"])
@@ -222,24 +228,24 @@ async def test_live_dispatcher_devices_and_races() -> None:
 
         # Dedupe blocks duplicate (task_id, reason)
         r_dup = await disp.process_event(
-            {"user_id": uid, "task_id": "t_1", "reason": "approval_required", "urgency": "high", "summary": "push again"},
+            {"user_id": uid, "task_id": t_1, "reason": "approval_required", "urgency": "high", "summary": "push again"},
             now_utc=_utc(12, 1),
         )
         ok("dedupe blocks repeat callback", r_dup["status"] == "deduped", str(r_dup))
 
         # Rate limit (max 2/hr; t_1 already counted #1, t_2 is #2, t_3 is rate_limited, critical bypasses!)
         r2 = await disp.process_event(
-            {"user_id": uid, "task_id": "t_2", "reason": "blocker", "urgency": "normal", "summary": "b"},
+            {"user_id": uid, "task_id": t_2, "reason": "blocker", "urgency": "normal", "summary": "b"},
             now_utc=_utc(12, 2),
         )
         created_calls.append(r2["call_id"])
         r3 = await disp.process_event(
-            {"user_id": uid, "task_id": "t_3", "reason": "blocker", "urgency": "normal", "summary": "b"},
+            {"user_id": uid, "task_id": t_3, "reason": "blocker", "urgency": "normal", "summary": "b"},
             now_utc=_utc(12, 3),
         )
         ok("rate limit suppresses over-quota callback", r3["status"] == "rate_limited", str(r3))
         rcrit = await disp.process_event(
-            {"user_id": uid, "task_id": "t_3", "reason": "error_critical", "urgency": "critical", "summary": "boom"},
+            {"user_id": uid, "task_id": t_3, "reason": "error_critical", "urgency": "critical", "summary": "boom"},
             now_utc=_utc(23, 30),  # inside overnight quiet hours AND over rate limit!
         )
         created_calls.append(rcrit["call_id"])
@@ -267,15 +273,17 @@ async def test_live_dispatcher_devices_and_races() -> None:
         for cid in created_calls:
             await hs.client.delete(f"call:state:{cid}", f"call:epoch:{cid}", f"call:turns:{cid}")
             await hs.client.zrem("callbacks:ringing_deadlines", cid)
-        await hs.client.delete(
-            f"cb:dispatch_dedupe:t_1:approval_required",
-            f"cb:dispatch_dedupe:t_2:blocker",
-            f"cb:dispatch_dedupe:t_3:blocker",
-            f"cb:rate:{uid}:{_utc(12, 0).strftime('%Y%m%d%H')}",
-        )
+        if 't_1' in locals():
+            await hs.client.delete(
+                f"cb:dispatch_dedupe:{t_1}:approval_required",
+                f"cb:dispatch_dedupe:{t_2}:blocker",
+                f"cb:dispatch_dedupe:{t_3}:blocker",
+                f"cb:rate:{uid}:{_utc(12, 0).strftime('%Y%m%d%H')}",
+            )
         async with store._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM callback_audit_logs WHERE user_id = %s", (uid,))
+                await cur.execute("DELETE FROM tasks WHERE user_id = %s", (uid,))
                 await cur.execute("DELETE FROM device_tokens WHERE user_id = %s", (uid,))
                 await cur.execute("DELETE FROM sessions WHERE user_id = %s", (uid,))
         await hs.close()

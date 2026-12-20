@@ -655,6 +655,11 @@ class PostgresStore(BaseStore):
     ) -> None:
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
+                valid_task_id = task_id
+                if valid_task_id:
+                    await cur.execute("SELECT 1 FROM tasks WHERE id = %s", (valid_task_id,))
+                    if await cur.fetchone() is None:
+                        valid_task_id = None
                 await cur.execute(
                     """
                     INSERT INTO callback_audit_logs (
@@ -665,7 +670,7 @@ class PostgresStore(BaseStore):
                     ON CONFLICT (call_id) DO NOTHING
                     """,
                     (
-                        call_id, user_id, task_id, direction, reason, urgency,
+                        call_id, user_id, valid_task_id, direction, reason, urgency,
                         room_name, push_channel, push_status, summary_preview,
                         greeting_text, ring_started_at, expires_at, outcome,
                     ),

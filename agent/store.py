@@ -1090,6 +1090,85 @@ class PostgresStore(BaseStore):
                 ]
                 return task
 
+    async def requeue_orphaned_running_tasks(self) -> list[str]:
+        """Reset parent tasks left in 'running' after a crash/SIGKILL back to 'queued'."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'queued', blocker_reason = NULL, updated_at = NOW()
+                    WHERE status = 'running' AND parent_task_id IS NULL
+                    RETURNING id
+                    """
+                )
+                ids = [r[0] for r in await cur.fetchall()]
+        for tid in ids:
+            try:
+                await self.add_task_event(tid, "recovered_after_restart", "pm_supervisor", {"reason": "orchestrator_startup"})
+            except Exception:
+                pass
+        return ids
+
+    async def compute_task_eta(self, user_id: str, task_id: str) -> dict[str, Any] | None:
+        """Compute live ETA, remaining stages, and stall detection from DB + recent otel_spans."""
+        from datetime import datetime, timezone
+
+        task = await self.get_task(user_id, task_id)
+        if not task:
+            return None
+        stage_order = ["intake", "planning", "architecture", "coding", "deploying", "qa", "ceo_review", "done"]
+        cur_stage = task.get("stage") or "intake"
+        if cur_stage in ("done", "cancelled"):
+            return {"task_id": task_id, "status": task["status"], "stage": cur_stage, "eta_minutes": 0, "stalled": False, "remaining_stages": []}
+        try:
+            idx = stage_order.index(cur_stage)
+        except ValueError:
+            idx = 0
+        remaining = stage_order[idx:-1]  # exclude 'done'
+        # Estimate ~2-3 LLM steps per remaining stage using recent orchestrator latency (clamped).
+        avg_step_sec = 8.0
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT AVG(duration_ms) FROM otel_spans
+                    WHERE service = 'agent-orchestrator' AND name = 'freellmapi.chat'
+                      AND created_at >= NOW() - INTERVAL '2 hours'
+                    """
+                )
+                row = await cur.fetchone()
+                if row and row[0]:
+                    avg_step_sec = max(3.0, min(45.0, float(row[0]) / 1000.0))
+        est_steps = max(1, len(remaining) * 2)
+        eta_min = max(1, round((est_steps * avg_step_sec) / 60.0))
+        stalled = False
+        idle_sec = 0
+        upd = task.get("updated_at")
+        if upd and task["status"] == "running":
+            try:
+                upd_dt = datetime.fromisoformat(upd.replace("Z", "+00:00"))
+                idle_sec = int((datetime.now(timezone.utc) - upd_dt).total_seconds())
+                stalled = idle_sec > 180
+            except ValueError:
+                pass
+        reports = task.get("reports") or []
+        return {
+            "task_id": task_id,
+            "title": task["title"],
+            "status": task["status"],
+            "stage": cur_stage,
+            "owner_role": task["owner_role"],
+            "blocker_reason": task.get("blocker_reason") or "",
+            "remaining_stages": remaining,
+            "avg_llm_step_sec": round(avg_step_sec, 1),
+            "eta_minutes": eta_min,
+            "idle_sec": idle_sec,
+            "stalled": stalled,
+            "last_report": (reports[-1]["summary"][:300] if reports else ""),
+            "last_verdict": (reports[-1]["verdict"] if reports else ""),
+        }
+
     async def claim_next_task(self) -> dict | None:
         """Atomically claim one queued parent task using SELECT ... FOR UPDATE SKIP LOCKED."""
         async with self._pool.connection() as conn:

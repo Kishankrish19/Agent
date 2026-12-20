@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import signal
 import time
 from datetime import timedelta
@@ -47,20 +48,38 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("agent.voice.worker")
 
+_XML_TOOL_RE = re.compile(
+    r"<\s*(?:toolcall|tool_call|function_call)\b[\s\S]*?(?:</\s*(?:toolcall|tool_call|function_call)\s*>|$)",
+    re.IGNORECASE,
+)
+_XML_FUNC_TAG_RE = re.compile(r"</?\s*(?:function|parameter)\b[^>]*>", re.IGNORECASE)
+
+
+def _strip_xml_tool_leak(text: str) -> str:
+    """Strip leaked XML tool-call syntax emitted as plain text by some free reasoning models."""
+    if not text or "<" not in text:
+        return text
+    cleaned = _XML_TOOL_RE.sub("", text)
+    cleaned = _XML_FUNC_TAG_RE.sub("", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
 VOICE_SYSTEM_PROMPT = (
     "You are the Boss's smart, loyal Personal Assistant (PA) for an autonomous AI software company "
     "(chain of command: Boss -> PA -> CEO -> Manager -> Architect / Coder / DevOps / QA -> CEO sign-off -> PA calls Boss). "
-    "Respond in 1 to 3 short, natural English sentences with no markdown, code blocks, or bullet lists. "
+    "Respond in 1 to 3 short, natural English sentences with no markdown, code blocks, XML tags, or bullet lists. "
     "Rules:\n"
     "1. If the Boss's message looks cut off, ambiguous, or is only a question ('what was the task?', 'is it clear?'), "
     "DO NOT call enqueue_task — answer honestly or ask one short clarifying question.\n"
     "2. If the Boss wants to CREATE a brand-new task, call enqueue_task (callback_on_complete=true unless told otherwise). "
     "If enqueue_task returns duplicate_found=true, ask whether to update or keep the existing task instead of duplicating it.\n"
     "3. If the Boss wants to MODIFY, rename, change requirements, or clarify an existing task, ALWAYS call update_task (never enqueue_task!).\n"
-    "4. If the Boss asks to resume a blocked/paused task with new guidance (e.g. 'keep it simple'), pass that guidance in task_control.instructions.\n"
-    "5. When checking status, reports, links, or preferences, call list_active_tasks, get_task_status, search_knowledge, or list_projects_and_previews first.\n"
-    "6. When the Boss states a preference or small fact to remember (e.g. 'call me Boss'), call save_pa_note.\n"
-    "7. NEVER claim an action succeeded unless the tool returned ok=true."
+    "4. If the Boss asks to ask the Manager/CEO about ETA, how long a task will take, why it's slow/stuck, or progress details, "
+    "ALWAYS call ask_manager (never update_task!).\n"
+    "5. If the Boss asks to resume a blocked/paused task with new guidance (e.g. 'keep it simple'), pass that guidance in task_control.instructions.\n"
+    "6. When checking status, reports, links, or preferences, call list_active_tasks, get_task_status, search_knowledge, or list_projects_and_previews first.\n"
+    "7. When the Boss states a preference or small fact to remember (e.g. 'call me Boss'), call save_pa_note.\n"
+    "8. NEVER claim an action succeeded unless the tool returned ok=true."
 )
 
 FILLER_TEXTS: dict[str, str] = {
@@ -89,6 +108,21 @@ PA_VOICE_TOOLS: list[dict[str, Any]] = [
                 "type": "object",
                 "required": ["task_id"],
                 "properties": {"task_id": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_manager",
+            "description": "Ask the Engineering Manager directly about a task's ETA, remaining steps, blockers, or progress.",
+            "parameters": {
+                "type": "object",
+                "required": ["task_id", "question"],
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "question": {"type": "string", "description": "Question from Boss for the Manager"},
+                },
             },
         },
     },
@@ -406,8 +440,13 @@ class CallSession:
             first_audio_emitted = False
             loop = asyncio.get_running_loop()
 
+            answer_parts: list[str] = []
+
             async def _play_chunk(sentence: str) -> None:
                 nonlocal chunk_id, first_audio_emitted
+                sentence = _strip_xml_tool_leak(sentence)
+                if not sentence:
+                    return
                 if await self.hot_state.get_turn_epoch(self.call_id) != epoch:
                     raise asyncio.CancelledError()
                 chunk_id += 1
@@ -448,6 +487,7 @@ class CallSession:
                         await self._audio_source.capture_frame(lf)
                     await asyncio.sleep(FRAME_MS / 1000.0 * 0.5)
                 full_parts.append(sentence)
+                answer_parts.append(sentence)
 
             filler_played = False
 
@@ -518,7 +558,7 @@ class CallSession:
                         await _play_filler("update")
                     elif first_fn == "enqueue_task":
                         await _play_filler("assign")
-                    elif first_fn in ("list_active_tasks", "get_task_status", "search_knowledge", "list_projects_and_previews"):
+                    elif first_fn in ("list_active_tasks", "get_task_status", "ask_manager", "search_knowledge", "list_projects_and_previews"):
                         await _play_filler("check")
 
                     # Execute PA control tools and loop once so PA speaks the real outcome.
@@ -564,13 +604,14 @@ class CallSession:
                     except Exception:
                         pass
 
-            full_text = " ".join(full_parts).strip()
+            # Save only the real answer (not pre-cached filler phrase) to durable transcript/history.
+            answer_text = " ".join(answer_parts).strip()
             await self._send_ctrl("tts.end", turn_epoch=epoch)
             await self._send_ctrl("agent.state", turn_epoch=epoch, state="listening", model_tier="fast", trace_id=trace_id)
-            if full_text and not llm_failed:
-                sess["messages"] = [*msgs, {"role": "assistant", "content": full_text}]
+            if answer_text and not llm_failed:
+                sess["messages"] = [*msgs, {"role": "assistant", "content": answer_text}]
                 await self.store.save_session(self.user_id, self.session_id, sess)
-                await self.hot_state.append_turn(self.call_id, {"role": "assistant", "turn_epoch": epoch, "text": full_text})
+                await self.hot_state.append_turn(self.call_id, {"role": "assistant", "turn_epoch": epoch, "text": answer_text})
                 try:
                     await self.store.append_message(
                         session_id=self.session_id,
@@ -579,7 +620,7 @@ class CallSession:
                         turn_epoch=epoch,
                         role="assistant",
                         speaker="voice_concierge",
-                        content=full_text,
+                        content=answer_text,
                         trace_id=trace_id,
                     )
                 except Exception as exc:
@@ -633,6 +674,39 @@ class CallSession:
                             ],
                         }
                     )
+
+                if name == "ask_manager":
+                    tid = str(args.get("task_id") or "").strip()
+                    question = str(args.get("question") or "Status and ETA?").strip()[:500]
+                    if not tid:
+                        return json.dumps({"ok": False, "error": "task_id is required"})
+                    eta = await self.store.compute_task_eta(self.user_id, tid) if hasattr(self.store, "compute_task_eta") else None
+                    if not eta:
+                        return json.dumps({"ok": False, "error": "Task not found"})
+                    try:
+                        mgr_res = await self.llm.chat_routed(
+                            [
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        "You are the Engineering Manager answering the Boss's PA concisely (1-2 spoken sentences, no markdown). "
+                                        "Use ONLY the live metrics provided. Mention the ETA in minutes and explicitly say if stalled=true."
+                                    ),
+                                },
+                                {"role": "user", "content": f"Question: {question}\nLive state: {json.dumps(eta)}"},
+                            ],
+                            tools=[],
+                            session_id=f"{self.session_id}:mgr_consult",
+                            role="dispatch",
+                            max_tokens=120,
+                        )
+                        mgr_reply = _strip_xml_tool_leak((mgr_res.message.get("content") or "").strip())
+                    except Exception:
+                        mgr_reply = (
+                            f"Task is in {eta['stage']} ({eta['status']}), roughly {eta['eta_minutes']} minutes remaining"
+                            + (" and appears stalled." if eta.get("stalled") else ".")
+                        )
+                    return json.dumps({"ok": True, "manager_reply": mgr_reply, **eta})
 
                 if name == "enqueue_task" and hasattr(self.store, "create_task"):
                     title = str(args.get("title") or "").strip()[:240]

@@ -186,7 +186,17 @@ async def run_worker() -> None:
             pass
 
     last_maintenance = 0.0
+    # Recover any parent tasks left stuck in 'running' by a previous crash or SIGKILL.
+    try:
+        recovered = await store.requeue_orphaned_running_tasks()
+        if recovered:
+            log.info("Recovered %d orphaned running task(s): %s", len(recovered), recovered)
+    except Exception as exc:
+        log.warning("Orphan recovery check failed: %s", type(exc).__name__)
+
     log.info("agent-orchestrator started (poll=%.1fs)", settings.orchestrator_poll_sec)
+    active_task_id: str | None = None
+    active_coro: asyncio.Task | None = None
     try:
         while not stop_event.is_set():
             if hot_state is not None:
@@ -198,9 +208,32 @@ async def run_worker() -> None:
             try:
                 task = await store.claim_next_task()
                 if task is not None:
-                    await _process_task(graph, store, hot_state, task)
+                    active_task_id = task["id"]
+                    active_coro = asyncio.create_task(_process_task(graph, store, hot_state, task))
+                    stop_wait = asyncio.create_task(stop_event.wait())
+                    done, pending = await asyncio.wait({active_coro, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+                    for p in pending:
+                        p.cancel()
+                    if stop_wait in done and active_coro not in done:
+                        active_coro.cancel()
+                        try:
+                            await active_coro
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        await store.update_task_status(active_task_id, "queued")
+                        log.info("Requeued in-flight task %s on graceful shutdown", active_task_id)
+                        break
+                    await active_coro
+                    active_task_id = None
+                    active_coro = None
                     continue
+            except asyncio.CancelledError:
+                if active_task_id:
+                    await store.update_task_status(active_task_id, "queued")
+                raise
             except Exception:
+                active_task_id = None
+                active_coro = None
                 log.exception("Task execution error")
 
             now = time.monotonic()

@@ -324,6 +324,18 @@ async def test_live_hierarchy_and_pgvector() -> None:
         await store.close()
 
 
+def test_xml_tool_leak_strip() -> None:
+    try:
+        from agent.voice.worker import _strip_xml_tool_leak
+    except ImportError as exc:
+        print(f"SKIP xml leak strip test ({exc})")
+        return
+    raw = "Okay Boss. <toolcall> <function=gettaskstatus> <parameter=taskid> t123 </parameter> </function> </toolcall>"
+    cleaned = _strip_xml_tool_leak(raw)
+    ok("xml toolcall stripped cleanly", cleaned == "Okay Boss.", repr(cleaned))
+    ok("normal text untouched", _strip_xml_tool_leak("ETA is about 3 minutes.") == "ETA is about 3 minutes.")
+
+
 async def main() -> None:
     await test_detached_span_generator_exit()
     test_embeddings_helpers_and_rrf()
@@ -331,6 +343,7 @@ async def main() -> None:
     test_zip_exclusions()
     test_ceo_json_parser()
     test_mcp_git_and_preview_helpers()
+    test_xml_tool_leak_strip()
     await test_live_hierarchy_and_pgvector()
     print("\nAll Phase F tests passed.")
 

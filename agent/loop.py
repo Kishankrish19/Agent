@@ -191,7 +191,7 @@ class Agent:
 
         # 2. Sign-in details: ask the client app, not the model.
         credentials = None
-        if conn.config.auth_fields:
+        if conn.needs_auth(tool):
             credentials = await self.store.get_credentials(user, app)
             if credentials is None:
                 yield self._ask_credentials(state, conn)

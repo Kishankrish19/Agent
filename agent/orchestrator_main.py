@@ -1,0 +1,194 @@
+"""Background LangGraph orchestrator worker (agent-orchestrator.service).
+
+Claims queued tasks from PostgreSQL via FOR UPDATE SKIP LOCKED, runs the multi-agent
+StateGraph with AsyncPostgresSaver, emits outbound callback events to Redis, refreshes
+rolling session summaries, prunes old OTel spans, and maintains presence:orchestrator.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+import time
+
+from langgraph.types import Command
+
+from .config import load_apps, load_settings
+from .graph import GraphDeps, build_company_graph, open_postgres_checkpointer
+from .hot_state import HotState
+from .hub import ToolHub
+from .llm import LLM
+from .memory import MemoryInjector, maybe_refresh_summary
+from .observability import current_trace_id, init_observability, shutdown_observability, start_span
+from .store import PostgresStore
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("agent.orchestrator")
+
+HEARTBEAT_KEY = "presence:orchestrator"
+HEARTBEAT_TTL_SEC = 30
+MAINTENANCE_INTERVAL_SEC = 3600
+
+
+async def _process_task(graph, store: PostgresStore, hot_state: HotState | None, task: dict) -> None:
+    task_id = task["id"]
+    user_id = task["user_id"]
+    session_id = task.get("session_id") or f"task_{task_id}"
+    config = {"configurable": {"thread_id": session_id}}
+
+    with start_span("orchestrator.task", {"task.id": task_id, "user.id": user_id, "session.id": session_id}):
+        tid = current_trace_id()
+        # Ensure backing session row exists so approvals/session_messages foreign keys succeed.
+        if await store.load_session(user_id, session_id) is None:
+            await store.save_session(user_id, session_id, store.empty_state())
+        await store.add_task_event(task_id, "claimed", "pm_supervisor", {"session_id": session_id}, trace_id=tid)
+
+        # If task has a pending approval resolution recorded, resume exact checkpoint.
+        snap = await graph.aget_state(config)
+        resume_payload = None
+        if snap and getattr(snap, "interrupts", None):
+            intr = snap.interrupts[0].value
+            if isinstance(intr, dict) and intr.get("type") == "approval_required" and intr.get("approval_id"):
+                ap = await store.get_approval(user_id, intr["approval_id"])
+                if ap and ap["status"] in ("approved", "declined"):
+                    resume_payload = {"approve": ap["status"] == "approved", "decided_via": "api"}
+                else:
+                    await store.update_task_status(task_id, "waiting_approval")
+                    return
+
+        if resume_payload is not None:
+            result = await graph.ainvoke(Command(resume=resume_payload), config=config)
+        else:
+            initial_state = {
+                "session_id": session_id,
+                "user_id": user_id,
+                "project_key": task.get("repo_path") or "global",
+                "channel": "task_queue",
+                "active_role": "pm_supervisor",
+                "next_role": "pm_supervisor",
+                "messages": [{"role": "user", "content": f"{task['title']}\n\n{task.get('description') or ''}".strip()}],
+                "active_task_id": task_id,
+                "task_goal": task["title"],
+                "qa_bounces": 0,
+                "step_count": 0,
+                "approved_call_ids": [],
+                "events": [],
+                "trace_id": tid,
+            }
+            result = await graph.ainvoke(initial_state, config=config)
+
+        # Check whether the run paused at an HITL interrupt().
+        after = await graph.aget_state(config)
+        if after and getattr(after, "interrupts", None):
+            intr_val = after.interrupts[0].value
+            await store.update_task_status(task_id, "waiting_approval")
+            await store.add_task_event(task_id, "interrupted", "pm_supervisor", intr_val if isinstance(intr_val, dict) else {}, trace_id=tid)
+            log.info("Task %s paused for HITL interrupt", task_id)
+            return
+
+        next_role = result.get("next_role", "done")
+        final_status = "blocked" if next_role == "blocked" else "done"
+        await store.update_task_status(
+            task_id,
+            final_status,
+            owner_role=result.get("active_role", "pm_supervisor"),
+            blocker_reason=result.get("final_reply") if final_status == "blocked" else None,
+        )
+        await store.add_task_event(
+            task_id,
+            final_status,
+            result.get("active_role", "pm_supervisor"),
+            {"reply": (result.get("final_reply") or "")[:400]},
+            trace_id=tid,
+        )
+        log.info("Task %s finished with status=%s", task_id, final_status)
+
+
+async def run_worker() -> None:
+    settings = load_settings()
+    if settings.storage_backend != "postgres":
+        raise SystemExit("agent-orchestrator requires STORAGE_BACKEND=postgres")
+
+    init_observability(settings, service_name="agent-orchestrator")
+    store = PostgresStore(settings.postgres_dsn, settings.vault_key, min_size=1, max_size=6)
+    await store.start()
+
+    hot_state = None
+    if settings.redis_url:
+        hot_state = HotState(settings.redis_url)
+        await hot_state.start()
+
+    hub = ToolHub(load_apps(settings.apps_file))
+    await hub.start()
+
+    llm = LLM(
+        settings.llm_base_url,
+        settings.llm_api_key,
+        settings.llm_model,
+        model_fast=settings.llm_model_fast,
+        model_smart=settings.llm_model_smart,
+        model_code=settings.llm_model_code,
+        model_review=settings.llm_model_review,
+        model_reliable=settings.llm_model_reliable,
+    )
+    memory = MemoryInjector(settings)
+    cp_pool, checkpointer = await open_postgres_checkpointer(settings.postgres_dsn)
+    deps = GraphDeps(settings=settings, store=store, hub=hub, llm=llm, memory=memory, hot_state=hot_state)
+    graph = build_company_graph(deps, checkpointer=checkpointer)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    last_maintenance = 0.0
+    log.info("agent-orchestrator started (poll=%.1fs)", settings.orchestrator_poll_sec)
+    try:
+        while not stop_event.is_set():
+            if hot_state is not None:
+                try:
+                    await hot_state.client.set(HEARTBEAT_KEY, str(int(time.time())), ex=HEARTBEAT_TTL_SEC)
+                except Exception as exc:
+                    log.warning("Heartbeat update failed: %s", type(exc).__name__)
+
+            try:
+                task = await store.claim_next_task()
+                if task is not None:
+                    await _process_task(graph, store, hot_state, task)
+                    continue
+            except Exception:
+                log.exception("Task execution error")
+
+            now = time.monotonic()
+            if now - last_maintenance >= MAINTENANCE_INTERVAL_SEC:
+                last_maintenance = now
+                try:
+                    pruned = await store.prune_otel_spans(settings.otel_retention_days)
+                    if pruned:
+                        log.info("Pruned %d expired otel_spans rows", pruned)
+                    for sid, uid, st in await store.list_sessions_needing_summary(limit=5):
+                        await maybe_refresh_summary(store, llm, user_id=uid, session_id=sid, messages=st.get("messages") or [])
+                except Exception as exc:
+                    log.warning("Maintenance pass failed: %s", type(exc).__name__)
+
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=settings.orchestrator_poll_sec)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        log.info("agent-orchestrator shutting down")
+        await hub.stop()
+        await llm.close()
+        await cp_pool.close()
+        if hot_state is not None:
+            await hot_state.close()
+        await store.close()
+        shutdown_observability()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_worker())

@@ -29,7 +29,22 @@ class Settings:
     otel_retention_days: int = 14
     langsmith_api_key: str = ""
     langsmith_project: str = "agent-hub"
-    max_llm_calls: int = 12      # per user message, stops runaway loops
+    # Phase C: role routing, memory budgets, orchestrator
+    orchestrator_engine: str = "legacy"  # legacy | langgraph
+    llm_model_fast: str = "auto:fast"
+    llm_model_smart: str = "auto:smart"
+    llm_model_code: str = "auto:smart"
+    llm_model_review: str = "auto:smart"
+    llm_model_reliable: str = "auto:reliable"
+    workspaces_root: Path = field(default_factory=lambda: ROOT / "workspaces")
+    context_budget_voice: int = 2200
+    context_budget_work: int = 5500
+    history_budget_voice: int = 2000
+    history_budget_work: int = 6500
+    max_graph_steps: int = 16
+    max_qa_bounces: int = 2
+    orchestrator_poll_sec: float = 1.0
+    max_llm_calls: int = 12      # per user message / worker micro-loop
     max_direct_tools: int = 25   # above this, tools are loaded app by app
 
 
@@ -44,6 +59,7 @@ class AppConfig:
     url: str | None = None
     auth_fields: list[dict] = field(default_factory=list)
     auth_help: str = ""
+    auth_tools: list[str] = field(default_factory=list)  # empty = all tools require auth
     confirm: list[str] = field(default_factory=list)
 
 
@@ -64,6 +80,13 @@ def load_settings() -> Settings:
     postgres_dsn = os.environ.get("POSTGRES_DSN", "").strip()
     if storage_backend == "postgres" and not postgres_dsn:
         raise RuntimeError("STORAGE_BACKEND=postgres requires POSTGRES_DSN in .env")
+    engine = os.environ.get("ORCHESTRATOR_ENGINE", "legacy").strip().lower()
+    if engine not in ("legacy", "langgraph"):
+        raise RuntimeError(f"Unsupported ORCHESTRATOR_ENGINE={engine!r}; use 'legacy' or 'langgraph'")
+    ws_raw = os.environ.get("WORKSPACES_ROOT", "").strip()
+    workspaces_root = Path(ws_raw) if ws_raw else (ROOT / "workspaces")
+    if not workspaces_root.is_absolute():
+        workspaces_root = (ROOT / workspaces_root).resolve()
     return Settings(
         llm_base_url=os.environ.get("FREELLM_BASE_URL", "http://127.0.0.1:5555/v1"),
         llm_api_key=os.environ.get("FREELLM_API_KEY", ""),
@@ -81,6 +104,20 @@ def load_settings() -> Settings:
         otel_retention_days=int(os.environ.get("OTEL_RETENTION_DAYS", "14")),
         langsmith_api_key=os.environ.get("LANGSMITH_API_KEY", "").strip(),
         langsmith_project=os.environ.get("LANGSMITH_PROJECT", "agent-hub").strip(),
+        orchestrator_engine=engine,
+        llm_model_fast=os.environ.get("FREELLM_MODEL_FAST", "auto:fast").strip(),
+        llm_model_smart=os.environ.get("FREELLM_MODEL_SMART", "auto:smart").strip(),
+        llm_model_code=os.environ.get("FREELLM_MODEL_CODE", "auto:smart").strip(),
+        llm_model_review=os.environ.get("FREELLM_MODEL_REVIEW", "auto:smart").strip(),
+        llm_model_reliable=os.environ.get("FREELLM_MODEL_RELIABLE", "auto:reliable").strip(),
+        workspaces_root=workspaces_root,
+        context_budget_voice=int(os.environ.get("CONTEXT_BUDGET_VOICE", "2200")),
+        context_budget_work=int(os.environ.get("CONTEXT_BUDGET_WORK", "5500")),
+        history_budget_voice=int(os.environ.get("HISTORY_BUDGET_VOICE", "2000")),
+        history_budget_work=int(os.environ.get("HISTORY_BUDGET_WORK", "6500")),
+        max_graph_steps=int(os.environ.get("MAX_GRAPH_STEPS", "16")),
+        max_qa_bounces=int(os.environ.get("MAX_QA_BOUNCES", "2")),
+        orchestrator_poll_sec=float(os.environ.get("ORCHESTRATOR_POLL_SEC", "1.0")),
         max_direct_tools=int(os.environ.get("MAX_DIRECT_TOOLS", "25")),
     )
 
@@ -114,6 +151,7 @@ def load_apps(path: Path) -> dict[str, AppConfig]:
             url=_expand(server["url"]) if server.get("url") else None,
             auth_fields=(spec.get("auth") or {}).get("fields", []),
             auth_help=" ".join(str((spec.get("auth") or {}).get("help", "")).split()),
+            auth_tools=(spec.get("auth") or {}).get("tools", []),
             confirm=spec.get("confirm", []),
         )
     return apps

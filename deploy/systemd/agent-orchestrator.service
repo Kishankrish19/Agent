@@ -1,0 +1,21 @@
+[Unit]
+Description=Agent Hub Background LangGraph Orchestrator
+After=network-online.target docker.service agent-hub.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/agent-hub
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=1
+ExecStart=/home/ubuntu/agent-hub/.venv/bin/python -m agent.orchestrator_main
+Restart=always
+RestartSec=5
+Nice=5
+MemoryMax=1200M
+CPUQuota=120%
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

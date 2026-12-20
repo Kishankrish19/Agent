@@ -1,23 +1,56 @@
-# One block per app. To add a tool: write an MCP server, add a block, restart.
-# No apps are connected yet. To try Agent Hub with a pretend app first:
-#   APPS_FILE=apps.demo.yaml uvicorn agent.api:app --port 8000
-#
-# Template (see README, section 2, for the matching MCP server):
-#
-# apps:
-#   notes:
-#     description: Personal notes.
-#     instructions: |
-#       - Any rules the model should follow for this app.
-#     server:
-#       command: python
-#       args: ["mcp_servers/notes.py"]
-#       env:
-#         NOTES_BASE_URL: ${NOTES_BASE_URL:-https://notes.example.com}
-#     auth:
-#       fields:
-#         - { name: email, label: Email }
-#         - { name: password, label: Password, secret: true }
-#     # Tool names (wildcards allowed) that need a yes from the user before running
-#     confirm: ["delete_*", "remove_*"]
-apps: {}
+# Production MCP servers for the autonomous AI software company.
+# All file/git/build tools are jailed strictly to WORKSPACES_ROOT.
+apps:
+  fs:
+    description: Scoped workspace filesystem (jailed to workspaces/; blocks secrets, keys, and DB files).
+    instructions: |
+      Always use paths relative to WORKSPACES_ROOT (e.g. "my-repo/src/app.py").
+      Never attempt to read or write files outside WORKSPACES_ROOT.
+    server:
+      command: python
+      args: ["mcp_servers/filesystem_scoped.py"]
+      env:
+        WORKSPACES_ROOT: ${WORKSPACES_ROOT:-workspaces}
+    confirm: ["delete_*"]
+
+  git:
+    description: Local git operations in workspaces/<repo> and GitHub PR/merge actions.
+    instructions: |
+      Work on a feature branch before modifying files.
+      Never stage .env, key, or database files.
+    server:
+      command: python
+      args: ["mcp_servers/git_github.py"]
+      env:
+        WORKSPACES_ROOT: ${WORKSPACES_ROOT:-workspaces}
+    auth:
+      fields:
+        - { name: token, label: GitHub Personal Access Token, secret: true }
+      tools: ["push_branch", "create_pull_request", "merge_pull_request"]
+      help: Used only in MCP _meta headers for push/PR/merge actions; never visible to models.
+    confirm: ["push_*", "delete_*", "create_pull_request", "merge_pull_request"]
+
+  pg:
+    description: Scoped read-only PostgreSQL inspection (protected secret tables blocked).
+    instructions: |
+      Use list_tables and describe_table before running query_readonly.
+    server:
+      command: python
+      args: ["mcp_servers/postgres_tools.py"]
+      env:
+        PG_TOOLS_DSN: ${PG_TOOLS_DSN:-}
+        POSTGRES_DSN: ${POSTGRES_DSN:-}
+        PG_TOOLS_ALLOW_WRITE: ${PG_TOOLS_ALLOW_WRITE:-false}
+    confirm: ["execute_write"]
+
+  build:
+    description: Allowlisted test/build/lint runner inside workspaces/<repo> (nice -n 10, tail-capped output).
+    instructions: |
+      Prefer run_allowlisted with pytest, python -m unittest, ruff, npm test/build/lint, or tsc --noEmit.
+    server:
+      command: python
+      args: ["mcp_servers/build_runner.py"]
+      env:
+        WORKSPACES_ROOT: ${WORKSPACES_ROOT:-workspaces}
+        BUILD_ALLOWED_CMDS: ${BUILD_ALLOWED_CMDS:-}
+    confirm: ["run_custom_command"]

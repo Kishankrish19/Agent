@@ -6,10 +6,14 @@ import logging
 import queue
 import re
 import threading
+from collections import deque
 from contextlib import contextmanager
 from typing import Any, Iterator
 
 log = logging.getLogger("agent.observability")
+
+_IGNORED_HTTP_PATHS = frozenset({"/health", "/health/ready"})
+_IGNORED_SPAN_NAMES = frozenset({"GET /health", "GET /health/ready", "HEAD /health", "HEAD /health/ready"})
 
 _SECRET_KEY_PARTS = (
     "authorization",
@@ -97,7 +101,10 @@ class _NoOpSpan:
 try:
     from opentelemetry import trace as _otel_trace
     from opentelemetry.sdk.resources import Resource as _OtelResource
-    from opentelemetry.sdk.trace import TracerProvider as _TracerProvider
+    from opentelemetry.sdk.trace import (
+        SpanProcessor as _SpanProcessor,
+        TracerProvider as _TracerProvider,
+    )
     from opentelemetry.sdk.trace.export import (
         BatchSpanProcessor as _BatchSpanProcessor,
         SpanExporter as _SpanExporter,
@@ -235,7 +242,74 @@ _provider = None
 _exporter_mode = "none"
 
 
-def init_observability(settings) -> str:
+class _NoiseFilterSpanProcessor(_SpanProcessor if _OTEL_AVAILABLE else object):
+    """Suppress /health and /health/ready root spans and all of their child spans."""
+
+    def __init__(self, downstream: Any, max_dropped_traces: int = 512):
+        self._downstream = downstream
+        self._lock = threading.Lock()
+        self._ring: deque[int] = deque()
+        self._dropped: set[int] = set()
+        self._max = max_dropped_traces
+
+    def _is_health_span(self, span: Any) -> bool:
+        name = getattr(span, "name", "") or ""
+        if name in _IGNORED_SPAN_NAMES:
+            return True
+        attrs = getattr(span, "attributes", None) or {}
+        for key in ("http.route", "url.path", "http.target"):
+            val = attrs.get(key)
+            if isinstance(val, str):
+                path = val.split("?", 1)[0]
+                if path in _IGNORED_HTTP_PATHS:
+                    return True
+        return False
+
+    def _mark_dropped(self, trace_id: int) -> None:
+        if not trace_id:
+            return
+        with self._lock:
+            if trace_id in self._dropped:
+                return
+            self._dropped.add(trace_id)
+            self._ring.append(trace_id)
+            while len(self._ring) > self._max:
+                old = self._ring.popleft()
+                self._dropped.discard(old)
+
+    def _is_dropped_trace(self, trace_id: int) -> bool:
+        with self._lock:
+            return trace_id in self._dropped
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:
+        ctx = span.get_span_context() if hasattr(span, "get_span_context") else None
+        tid = getattr(ctx, "trace_id", 0)
+        if self._is_health_span(span):
+            self._mark_dropped(tid)
+            return
+        if tid and self._is_dropped_trace(tid):
+            return
+        if hasattr(self._downstream, "on_start"):
+            self._downstream.on_start(span, parent_context)
+
+    def on_end(self, span: Any) -> None:
+        ctx = span.get_span_context() if hasattr(span, "get_span_context") else None
+        tid = getattr(ctx, "trace_id", 0)
+        if self._is_health_span(span):
+            self._mark_dropped(tid)
+            return
+        if tid and self._is_dropped_trace(tid):
+            return
+        self._downstream.on_end(span)
+
+    def shutdown(self) -> None:
+        self._downstream.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._downstream.force_flush(timeout_millis)
+
+
+def init_observability(settings, service_name: str | None = None) -> str:
     """Configure OTel TracerProvider once based on settings.obs_exporter."""
     global _provider, _exporter_mode
     mode = (getattr(settings, "obs_exporter", "none") or "none").strip().lower()
@@ -243,8 +317,8 @@ def init_observability(settings) -> str:
         _exporter_mode = "none"
         return _exporter_mode
 
-    service_name = getattr(settings, "otel_service_name", "agent-hub")
-    resource = _OtelResource.create({"service.name": service_name})
+    svc_name = service_name or getattr(settings, "otel_service_name", "agent-hub")
+    resource = _OtelResource.create({"service.name": svc_name})
     provider = _TracerProvider(resource=resource)
 
     if mode == "postgres":
@@ -253,10 +327,9 @@ def init_observability(settings) -> str:
             log.warning("OBS_EXPORTER=postgres requested without POSTGRES_DSN; tracing disabled")
             _exporter_mode = "none"
             return _exporter_mode
-        exporter = PostgresSpanExporter(dsn=dsn, service_name=service_name)
-        provider.add_span_processor(
-            _BatchSpanProcessor(exporter, max_queue_size=1024, max_export_batch_size=128, schedule_delay_millis=2000)
-        )
+        exporter = PostgresSpanExporter(dsn=dsn, service_name=svc_name)
+        batch = _BatchSpanProcessor(exporter, max_queue_size=1024, max_export_batch_size=128, schedule_delay_millis=2000)
+        provider.add_span_processor(_NoiseFilterSpanProcessor(batch))
         _exporter_mode = "postgres"
     elif mode == "langsmith":
         api_key = getattr(settings, "langsmith_api_key", "")
@@ -275,7 +348,7 @@ def init_observability(settings) -> str:
             endpoint="https://api.smith.langchain.com/otel/v1/traces",
             headers={"x-api-key": api_key, "Langsmith-Project": project},
         )
-        provider.add_span_processor(_BatchSpanProcessor(exporter))
+        provider.add_span_processor(_NoiseFilterSpanProcessor(_BatchSpanProcessor(exporter)))
         _exporter_mode = "langsmith"
     else:
         log.warning("Unknown OBS_EXPORTER=%r; tracing disabled", mode)
@@ -284,7 +357,7 @@ def init_observability(settings) -> str:
 
     _otel_trace.set_tracer_provider(provider)
     _provider = provider
-    log.info("Observability initialized (exporter=%s, service=%s)", _exporter_mode, service_name)
+    log.info("Observability initialized (exporter=%s, service=%s)", _exporter_mode, svc_name)
     return _exporter_mode
 
 

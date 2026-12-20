@@ -527,6 +527,379 @@ class PostgresStore(BaseStore):
                 )
                 return cur.rowcount or 0
 
+    # --- Phase C: memory snapshot, tasks, approvals, summaries ---------------
+    async def set_session_summary(self, user_id: str, session_id: str, summary: str) -> None:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE sessions SET summary = %s, updated_at = NOW() WHERE id = %s AND user_id = %s",
+                    (summary, session_id, user_id),
+                )
+
+    async def load_memory_snapshot(
+        self, *, user_id: str, session_id: str, project_key: str, query: str
+    ) -> dict[str, Any]:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, project_key, kind, title, content, pinned
+                    FROM shared_memories
+                    WHERE user_id = %s AND project_key IN (%s, 'global') AND pinned = TRUE
+                      AND kind IN ('preference', 'invariant')
+                    ORDER BY updated_at DESC LIMIT 12
+                    """,
+                    (user_id, project_key),
+                )
+                pinned = [
+                    {"id": r[0], "project_key": r[1], "kind": r[2], "title": r[3], "content": r[4], "pinned": r[5]}
+                    for r in await cur.fetchall()
+                ]
+                await cur.execute(
+                    """
+                    SELECT id, project_key, kind, title, content, pinned
+                    FROM shared_memories
+                    WHERE user_id = %s AND project_key IN (%s, 'global') AND kind = 'brief'
+                    ORDER BY (project_key = %s) DESC, updated_at DESC LIMIT 3
+                    """,
+                    (user_id, project_key, project_key),
+                )
+                briefs = [
+                    {"id": r[0], "project_key": r[1], "kind": r[2], "title": r[3], "content": r[4], "pinned": r[5]}
+                    for r in await cur.fetchall()
+                ]
+                await cur.execute(
+                    """
+                    SELECT id, app, tool, status, task_id
+                    FROM approvals
+                    WHERE user_id = %s AND status = 'pending'
+                    ORDER BY created_at DESC LIMIT 10
+                    """,
+                    (user_id,),
+                )
+                pending_approvals = [
+                    {"id": r[0], "app": r[1], "tool": r[2], "status": r[3], "task_id": r[4]}
+                    for r in await cur.fetchall()
+                ]
+                await cur.execute(
+                    """
+                    SELECT id, title, owner_role, status, depends_on, branch, blocker_reason
+                    FROM tasks
+                    WHERE user_id = %s AND status IN ('queued', 'running', 'blocked', 'waiting_approval')
+                    ORDER BY priority ASC, created_at ASC LIMIT 20
+                    """,
+                    (user_id,),
+                )
+                tasks = [
+                    {
+                        "id": r[0], "title": r[1], "owner_role": r[2], "status": r[3],
+                        "depends_on": r[4] or [], "branch": r[5], "blocker_reason": r[6],
+                    }
+                    for r in await cur.fetchall()
+                ]
+                await cur.execute(
+                    "SELECT summary FROM sessions WHERE id = %s AND user_id = %s",
+                    (session_id, user_id),
+                )
+                row = await cur.fetchone()
+                summary = row[0] if row and row[0] else ""
+
+                fts_hits: list[dict[str, Any]] = []
+                if (query or "").strip():
+                    await cur.execute(
+                        """
+                        SELECT id, project_key, kind, title, content, pinned
+                        FROM shared_memories
+                        WHERE user_id = %s AND project_key IN (%s, 'global')
+                          AND tsv @@ plainto_tsquery('english', %s)
+                        ORDER BY ts_rank(tsv, plainto_tsquery('english', %s)) DESC, updated_at DESC
+                        LIMIT 6
+                        """,
+                        (user_id, project_key, query, query),
+                    )
+                    fts_hits = [
+                        {"id": r[0], "project_key": r[1], "kind": r[2], "title": r[3], "content": r[4], "pinned": r[5]}
+                        for r in await cur.fetchall()
+                    ]
+        return {
+            "pinned": pinned,
+            "briefs": briefs,
+            "pending_approvals": pending_approvals,
+            "tasks": tasks,
+            "summary": summary,
+            "fts_hits": fts_hits,
+        }
+
+    async def list_memories(self, user_id: str, project_key: str | None = None, limit: int = 30) -> list[dict]:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                if project_key:
+                    await cur.execute(
+                        """
+                        SELECT id, project_key, kind, title, content, pinned, updated_at
+                        FROM shared_memories WHERE user_id = %s AND project_key = %s
+                        ORDER BY pinned DESC, updated_at DESC LIMIT %s
+                        """,
+                        (user_id, project_key, limit),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT id, project_key, kind, title, content, pinned, updated_at
+                        FROM shared_memories WHERE user_id = %s
+                        ORDER BY pinned DESC, updated_at DESC LIMIT %s
+                        """,
+                        (user_id, limit),
+                    )
+                rows = await cur.fetchall()
+        return [
+            {
+                "id": r[0], "project_key": r[1], "kind": r[2], "title": r[3],
+                "content": r[4], "pinned": r[5], "updated_at": r[6].isoformat() if r[6] else None,
+            }
+            for r in rows
+        ]
+
+    async def list_tasks(self, user_id: str, status: str | None = None, limit: int = 50) -> list[dict]:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                if status:
+                    await cur.execute(
+                        """
+                        SELECT id, session_id, parent_task_id, depends_on, title, description,
+                               owner_role, status, priority, repo_path, branch, blocker_reason,
+                               artifact_refs, created_at, updated_at
+                        FROM tasks WHERE user_id = %s AND status = %s
+                        ORDER BY priority ASC, created_at DESC LIMIT %s
+                        """,
+                        (user_id, status, limit),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT id, session_id, parent_task_id, depends_on, title, description,
+                               owner_role, status, priority, repo_path, branch, blocker_reason,
+                               artifact_refs, created_at, updated_at
+                        FROM tasks WHERE user_id = %s
+                        ORDER BY priority ASC, created_at DESC LIMIT %s
+                        """,
+                        (user_id, limit),
+                    )
+                rows = await cur.fetchall()
+        return [self._task_row(r) for r in rows]
+
+    @staticmethod
+    def _task_row(r) -> dict[str, Any]:
+        return {
+            "id": r[0], "session_id": r[1], "parent_task_id": r[2], "depends_on": r[3] or [],
+            "title": r[4], "description": r[5], "owner_role": r[6], "status": r[7],
+            "priority": r[8], "repo_path": r[9], "branch": r[10], "blocker_reason": r[11],
+            "artifact_refs": r[12] or [],
+            "created_at": r[13].isoformat() if r[13] else None,
+            "updated_at": r[14].isoformat() if r[14] else None,
+        }
+
+    async def get_task(self, user_id: str, task_id: str) -> dict | None:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, session_id, parent_task_id, depends_on, title, description,
+                           owner_role, status, priority, repo_path, branch, blocker_reason,
+                           artifact_refs, created_at, updated_at
+                    FROM tasks WHERE id = %s AND user_id = %s
+                    """,
+                    (task_id, user_id),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    return None
+                task = self._task_row(row)
+                await cur.execute(
+                    """
+                    SELECT id, event_type, actor_role, payload, trace_id, created_at
+                    FROM task_events WHERE task_id = %s ORDER BY created_at ASC LIMIT 100
+                    """,
+                    (task_id,),
+                )
+                task["events"] = [
+                    {
+                        "id": e[0], "event_type": e[1], "actor_role": e[2],
+                        "payload": e[3] or {}, "trace_id": e[4],
+                        "created_at": e[5].isoformat() if e[5] else None,
+                    }
+                    for e in await cur.fetchall()
+                ]
+                return task
+
+    async def claim_next_task(self) -> dict | None:
+        """Atomically claim one queued task using SELECT ... FOR UPDATE SKIP LOCKED."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    WITH candidate AS (
+                        SELECT id FROM tasks
+                        WHERE status = 'queued'
+                        ORDER BY priority ASC, created_at ASC
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT 1
+                    )
+                    UPDATE tasks t
+                    SET status = 'running', updated_at = NOW()
+                    FROM candidate c
+                    WHERE t.id = c.id
+                    RETURNING t.id, t.session_id, t.parent_task_id, t.depends_on, t.title,
+                              t.description, t.owner_role, t.status, t.priority, t.repo_path,
+                              t.branch, t.blocker_reason, t.artifact_refs, t.created_at,
+                              t.updated_at, t.user_id
+                    """
+                )
+                row = await cur.fetchone()
+                if not row:
+                    return None
+                task = self._task_row(row[:15])
+                task["user_id"] = row[15]
+                return task
+
+    async def update_task_status(
+        self,
+        task_id: str,
+        status: str,
+        *,
+        user_id: str | None = None,
+        owner_role: str | None = None,
+        blocker_reason: str | None = None,
+        branch: str | None = None,
+    ) -> None:
+        sets = ["status = %s", "updated_at = NOW()"]
+        params: list[Any] = [status]
+        if owner_role is not None:
+            sets.append("owner_role = %s")
+            params.append(owner_role)
+        if blocker_reason is not None:
+            sets.append("blocker_reason = %s")
+            params.append(blocker_reason)
+        if branch is not None:
+            sets.append("branch = %s")
+            params.append(branch)
+        where = "id = %s"
+        params.append(task_id)
+        if user_id is not None:
+            where += " AND user_id = %s"
+            params.append(user_id)
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE {where}", params)
+
+    async def add_task_event(
+        self, task_id: str, event_type: str, actor_role: str, payload: dict | None = None, trace_id: str | None = None
+    ) -> None:
+        from psycopg.types.json import Jsonb
+
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO task_events (task_id, event_type, actor_role, payload, trace_id)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (task_id, event_type, actor_role, Jsonb(redact_dict(payload)), trace_id),
+                )
+
+    async def create_approval(
+        self,
+        *,
+        approval_id: str,
+        user_id: str,
+        app: str,
+        tool: str,
+        arguments: dict | None = None,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        call_id: str | None = None,
+    ) -> bool:
+        """Idempotently insert a pending approval (returns True if newly created)."""
+        from psycopg.types.json import Jsonb
+
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO approvals (id, user_id, session_id, task_id, call_id, app, tool, args_redacted, status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    (approval_id, user_id, session_id, task_id, call_id, app, tool, Jsonb(redact_dict(arguments))),
+                )
+                return bool(cur.rowcount)
+
+    async def list_approvals(self, user_id: str, status: str = "pending") -> list[dict]:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, session_id, task_id, app, tool, args_redacted, status, decided_via, created_at
+                    FROM approvals WHERE user_id = %s AND status = %s
+                    ORDER BY created_at DESC LIMIT 50
+                    """,
+                    (user_id, status),
+                )
+                rows = await cur.fetchall()
+        return [
+            {
+                "id": r[0], "session_id": r[1], "task_id": r[2], "app": r[3], "tool": r[4],
+                "args_redacted": r[5] or {}, "status": r[6], "decided_via": r[7],
+                "created_at": r[8].isoformat() if r[8] else None,
+            }
+            for r in rows
+        ]
+
+    async def get_approval(self, user_id: str, approval_id: str) -> dict | None:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, session_id, task_id, call_id, app, tool, args_redacted, status
+                    FROM approvals WHERE id = %s AND user_id = %s
+                    """,
+                    (approval_id, user_id),
+                )
+                r = await cur.fetchone()
+        if not r:
+            return None
+        return {
+            "id": r[0], "session_id": r[1], "task_id": r[2], "call_id": r[3],
+            "app": r[4], "tool": r[5], "args_redacted": r[6] or {}, "status": r[7],
+        }
+
+    async def resolve_approval(self, user_id: str, approval_id: str, approve: bool, decided_via: str = "http") -> None:
+        status = "approved" if approve else "declined"
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE approvals SET status = %s, decided_via = %s, decided_at = NOW()
+                    WHERE id = %s AND user_id = %s AND status = 'pending'
+                    """,
+                    (status, decided_via, approval_id, user_id),
+                )
+
+    async def list_sessions_needing_summary(self, limit: int = 10) -> list[tuple[str, str, dict]]:
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, user_id, state FROM sessions
+                    WHERE jsonb_array_length(COALESCE(state->'messages', '[]'::jsonb)) >= 12
+                      AND summary = ''
+                    ORDER BY updated_at DESC LIMIT %s
+                    """,
+                    (limit,),
+                )
+                rows = await cur.fetchall()
+        return [(r[0], r[1], r[2] if isinstance(r[2], dict) else json.loads(r[2])) for r in rows]
+
 
 def build_store(settings) -> BaseStore:
     if settings.storage_backend == "postgres":

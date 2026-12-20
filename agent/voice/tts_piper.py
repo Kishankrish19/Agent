@@ -74,27 +74,37 @@ class PiperTTS:
             raise FileNotFoundError(f"Piper voice model not found: {self.model_path}")
 
         import onnxruntime as ort
-        from piper import PiperVoice
-
-        # Load voice and force single-thread ORT execution when supported.
-        cfg_arg = str(self.config_path) if self.config_path.exists() else None
         try:
-            voice = PiperVoice.load(str(self.model_path), config_path=cfg_arg, use_cuda=False)
-        except TypeError:
-            voice = PiperVoice.load(str(self.model_path), config_path=cfg_arg)
+            from piper_tts import PiperConfig, PiperVoice
+        except ImportError:  # pragma: no cover - fallback for piper < 1.9
+            from piper import PiperConfig, PiperVoice
 
-        sess = getattr(voice, "session", None)
-        if sess is not None:
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 1
-            opts.inter_op_num_threads = 1
-            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        # Build a single 1-thread ORT InferenceSession directly (avoids double-loading the 61 MB model).
+        cfg_file = self.config_path if self.config_path.exists() else Path(f"{self.model_path}.json")
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.enable_cpu_mem_arena = False
+        voice = None
+        if cfg_file.exists():
             try:
-                voice.session = ort.InferenceSession(
+                import json
+
+                cfg_dict = json.loads(cfg_file.read_text(encoding="utf-8"))
+                cfg = PiperConfig.from_dict(cfg_dict)
+                session = ort.InferenceSession(
                     str(self.model_path), sess_options=opts, providers=["CPUExecutionProvider"]
                 )
+                voice = PiperVoice(session=session, config=cfg)
             except Exception as exc:
-                log.warning("Could not replace Piper ORT session options: %s", type(exc).__name__)
+                log.warning("Direct PiperVoice init failed (%s); falling back to PiperVoice.load", type(exc).__name__)
+        if voice is None:
+            cfg_arg = str(cfg_file) if cfg_file.exists() else None
+            try:
+                voice = PiperVoice.load(str(self.model_path), config_path=cfg_arg, use_cuda=False)
+            except TypeError:
+                voice = PiperVoice.load(str(self.model_path), config_path=cfg_arg)
 
         self._voice = voice
         self._sample_rate = int(getattr(getattr(voice, "config", None), "sample_rate", 22050))

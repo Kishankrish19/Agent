@@ -392,7 +392,7 @@ async def test_live_langgraph_restart_survival() -> None:
     async def graph_handler(req, body, idx):
         call_seq["n"] += 1
         sys_txt = body["messages"][0]["content"]
-        if "PM / Engineering Supervisor" in sys_txt:
+        if "Engineering Manager" in sys_txt:
             if "coder:" in body["messages"][-1]["content"] or "QA_PASS" in sys_txt:
                 return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": '{"next":"done","reply":"All done","reason":"finished","callback_urgency":"none"}'}}]})
             return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": '{"next":"coder","reason":"delete old temp file"}'}}]})

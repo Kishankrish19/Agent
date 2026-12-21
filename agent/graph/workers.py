@@ -524,7 +524,7 @@ def make_worker_node(deps, role: str):
             }
 
         # Fast deterministic LangGraph pipeline for structured Work Orders (avoids fragile ReAct loops).
-        if not pending and state.get("work_order"):
+        if state.get("work_order"):
             if role == "coder":
                 fast_out = await run_coder_fast_path(deps, state)
                 if fast_out is not None:

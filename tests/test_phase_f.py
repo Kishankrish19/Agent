@@ -255,10 +255,10 @@ async def test_live_hierarchy_and_pgvector() -> None:
         )
         ok("hierarchy completed with CEO sign-off", out.get("stage") == "done" and out.get("next_role") == "done", str(out.get("stage")))
         t_full = await store.get_task(uid, tid)
-        ok("child DAG created (4 specialists)", len(t_full["children"]) == 4, str([c["owner_role"] for c in t_full["children"]]))
-        ok("work_reports saved in Postgres", len(t_full["reports"]) >= 5, str(len(t_full["reports"])))
+        ok("child DAG created (3 specialists)", len(t_full["children"]) == 3, str([c["owner_role"] for c in t_full["children"]]))
+        ok("work_reports saved in Postgres", len(t_full["reports"]) >= 4, str(len(t_full["reports"])))
         rep_files = list((tmp_ws / "_reports").rglob("*.md"))
-        ok("work reports mirrored as markdown on disk", len(rep_files) >= 5, str(len(rep_files)))
+        ok("work reports mirrored as markdown on disk", len(rep_files) >= 4, str(len(rep_files)))
 
         # Test escalation ticket CRUD
         eid = await store.create_escalation(

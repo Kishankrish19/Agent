@@ -57,13 +57,16 @@ def _strip_think(text: str) -> str:
 
 
 def _sanitize_rel_path(path_str: str, repo_slug: str) -> str | None:
-    raw = (path_str or "").strip().replace("\\", "/").lstrip("/")
-    if not raw:
+    raw = (path_str or "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/"):
+        return None
+    if ".." in Path(raw).parts:
         return None
     for prefix in (f"workspaces/{repo_slug}/", "workspaces/", f"{repo_slug}/"):
         if raw.lower().startswith(prefix.lower()):
             raw = raw[len(prefix):]
-    raw = raw.lstrip("./")
+    while raw.startswith("./"):
+        raw = raw[2:]
     if not raw or ".." in Path(raw).parts or raw.startswith(".git/"):
         return None
     bn = Path(raw).name.lower()

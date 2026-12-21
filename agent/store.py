@@ -1275,14 +1275,17 @@ class PostgresStore(BaseStore):
         if instructions is not None and instructions.strip():
             sets.append("meta_json = COALESCE(meta_json, '{}'::jsonb) || %s::jsonb")
             params.append(Jsonb({"boss_instructions": instructions.strip()[:1200]}))
+        clear_blocker = False
         if status is not None:
             sets.append("status = %s")
             params.append(status)
             if status == "queued":
-                sets.append("blocker_reason = NULL")
+                clear_blocker = True
         if reset_to_intake:
             sets.append("owner_role = 'ceo'")
             sets.append("stage = 'intake'")
+            clear_blocker = True
+        if clear_blocker:
             sets.append("blocker_reason = NULL")
         params.extend([task_id, user_id])
         async with self._pool.connection() as conn:

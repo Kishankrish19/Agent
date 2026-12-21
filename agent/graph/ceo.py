@@ -195,9 +195,19 @@ def make_ceo_node(deps):
                     stage="ceo_review", verdict="CEO_REJECT",
                     title=f"CEO rejected deliverable for {goal}", summary=reason,
                 )
+                needs_prev = bool((state.get("work_order") or {}).get("needs_preview") or evidence.get("needs_preview"))
+                retry_target = "devops_deployer" if (needs_prev and not preview_url) else "coder"
+                retry_stage = "deploying" if retry_target == "devops_deployer" else "coding"
+                evidence["qa_verdict"] = ""
+                if task_id and hasattr(deps.store, "update_task_status"):
+                    await deps.store.update_task_status(
+                        task_id, "running", owner_role=retry_target, stage=retry_stage,
+                        evidence_patch={"qa_verdict": ""},
+                    )
                 return {
                     "step_count": step, "llm_call_count": llm_calls, "active_role": "ceo",
-                    "next_role": "pm_supervisor", "stage": "coding", "ceo_bounces": ceo_bounces + 1,
+                    "next_role": retry_target, "stage": retry_stage, "evidence": evidence,
+                    "ceo_bounces": ceo_bounces + 1,
                     "handoff_note": f"CEO_REJECT: {reason}",
                     "last_model_routed": res.routed_via or res.model_requested,
                 }

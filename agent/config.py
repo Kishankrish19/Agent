@@ -41,7 +41,7 @@ class Settings:
     context_budget_work: int = 5500
     history_budget_voice: int = 2000
     history_budget_work: int = 6500
-    max_graph_steps: int = 40
+    max_graph_steps: int = 48
     max_qa_bounces: int = 2
     max_ceo_bounces: int = 1
     max_escalation_rounds: int = 2

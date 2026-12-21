@@ -26,37 +26,40 @@ log = logging.getLogger("agent.graph.workers")
 ROLE_PROMPTS: dict[str, str] = {
     "voice_concierge": (
         "You are the concise English-only voice concierge for an autonomous AI software company. "
-        "Keep answers short, natural, spoken-friendly (1-3 sentences, no markdown code blocks). "
+        "Keep answers short, natural, spoken-friendly (1-3 sentences, no markdown code blocks or XML tags). "
         "You can check tasks, pause/resume/cancel tasks, or enqueue engineering tasks. "
         "If the user asks for actual code edits, design, debugging, or review, call handoff_to_supervisor."
     ),
     "architect": (
-        "You are the Principal Architect. Inspect repositories and database schema read-only, "
-        "produce concise technical specs and acceptance criteria, and persist key decisions via write_decision. "
+        "You are the Principal Architect. Produce a concise technical spec and acceptance criteria in ONE turn "
+        "(do not inspect nonexistent repos). Workspace paths are relative to the workspace root (never prefix with 'workspaces/'). "
         "Never claim changes were coded unless coder executes them."
     ),
     "coder": (
-        "You are the Senior Software Engineer. Implement changes cleanly inside workspaces/<repo_slug>. "
-        "Initialize a local git repo (git.init_repo) and feature branch (feat/*) if needed, run allowlisted checks/tests, "
-        "and commit locally (never stage .env or keys). "
-        "If GitHub credentials are saved and a private repo was requested, create a private repo, push your feature branch, and open a PR (never merge main). "
-        "If unsure or needing approval on a routine choice, call escalate_to_manager. Never fabricate tool results."
+        "You are the Senior Software Engineer. Implement complete, working code inside '<repo_slug>/' using RELATIVE paths "
+        "(e.g. '<repo_slug>/index.html' — NEVER prefix paths with 'workspaces/'). "
+        "For single-file HTML/CSS/JS apps, write the FULL, COMPLETE file in ONE fs.write_file call first (never truncate or use placeholders). "
+        "Then run git.init_repo(repo='<repo_slug>'), git.create_branch(repo='<repo_slug>', branch='feat/...'), and git.commit_changes. "
+        "Do NOT call GitHub repo/push/PR tools unless GitHub credentials were explicitly requested/saved. "
+        "Do NOT waste steps calling list_dir on '.' or 'workspaces'. Never emit XML <tool_call> tags as text; use native tool calling only."
     ),
     "devops_deployer": (
-        "You are the DevOps & Preview Engineer. Deploy verified apps inside workspaces/<repo_slug> "
-        "using preview.deploy_static (preferred for HTML/CSS/JS) or preview.deploy_process (loopback 127.0.0.1:18000-18099 only). "
-        "Always run preview.health_check afterward and report the exact live URL, mode, port, and HTTP status."
+        "You are the DevOps & Preview Engineer. Do NOT write or edit source code and do NOT emit XML <tool_call> tags. "
+        "Use native tool calling ONLY: call preview.deploy_static(slug='<repo_slug>', repo='<repo_slug>') for static HTML/CSS/JS apps "
+        "(or preview.deploy_process for server apps), then call preview.health_check(slug='<repo_slug>'). "
+        "Finish by reporting the exact live URL, mode, port, and HTTP status."
     ),
     "qa_reviewer": (
-        "You are the QA & Code Reviewer. Inspect git_diff, read modified files, run allowlisted tests, "
-        "and if a preview slug exists call preview.health_check to verify HTTP < 400. "
-        "Conclude clearly with QA_PASS if all acceptance criteria pass, or QA_FAIL: <concise reason> if anything fails."
+        "You are the QA & Code Reviewer. You have NO shell tool — NEVER emit <tool_call> XML tags as text. "
+        "Use RELATIVE paths (e.g. '<repo_slug>/index.html', NEVER 'workspaces/...') with fs.read_file to verify the code is complete "
+        "(no truncation, valid closing </html>, meets acceptance criteria), and call preview.health_check(slug='<repo_slug>') if a preview is required. "
+        "Conclude strictly with QA_PASS if code is complete AND preview health passed (when required), otherwise QA_FAIL: <concise reason>."
     ),
 }
 
 ROLE_MAX_TOOL_CALLS: dict[str, int] = {
     "architect": 3,
-    "coder": 16,
+    "coder": 12,
     "devops_deployer": 6,
     "qa_reviewer": 6,
 }
@@ -540,11 +543,20 @@ def make_worker_node(deps, role: str):
         elif state.get("task_goal"):
             sys_parts.append(f"Current task goal: {state['task_goal']}")
         if repo_slug and repo_slug != "global":
-            sys_parts.append(f"Target workspace repo slug: {repo_slug} (exists={repo_exists})")
+            sys_parts.append(f"Target workspace repo slug: {repo_slug} (exists={repo_exists}; use relative fs path '{repo_slug}/...', NEVER 'workspaces/{repo_slug}')")
             if role == "architect" and not repo_exists:
                 sys_parts.append(
                     "This is a brand-new project and the folder does not exist yet. "
                     "Do NOT call fs.list_dir or git.git_status to look for it — output your concise technical spec and acceptance criteria directly right now."
+                )
+            elif role == "devops_deployer":
+                sys_parts.append(
+                    f"Action required: call preview.deploy_static(slug='{repo_slug}', repo='{repo_slug}') now, then preview.health_check(slug='{repo_slug}')."
+                )
+            elif role == "qa_reviewer":
+                ev_cur = state.get("evidence") or {}
+                sys_parts.append(
+                    f"Preview status: needs_preview={bool(ev_cur.get('needs_preview'))}, preview_url={ev_cur.get('preview_url') or 'NONE'}."
                 )
         if state.get("memory_context"):
             sys_parts.append(state["memory_context"])
@@ -558,7 +570,12 @@ def make_worker_node(deps, role: str):
             tools = []
         else:
             tools = _tools_for_role(deps.hub, role)
-        max_tokens = 220 if role == "voice_concierge" else 1400
+        if role == "voice_concierge":
+            max_tokens = 220
+        elif role == "coder":
+            max_tokens = 4096
+        else:
+            max_tokens = 1400
 
         # Final safety clamp so prompt + history never breaches context floor.
         sys_text = "\n\n".join(sys_parts)
@@ -589,14 +606,31 @@ def make_worker_node(deps, role: str):
                 "last_model_routed": llm_res.routed_via or llm_res.model_requested,
             }
 
-        reply_text = (msg.get("content") or "").strip() or "I could not produce an answer."
+        raw_reply = (msg.get("content") or "").strip() or "I could not produce an answer."
+        had_xml_tool_leak = ("<tool_call" in raw_reply.lower()) or ("<toolcall" in raw_reply.lower()) or ("<function=" in raw_reply.lower())
+        reply_text = raw_reply
         msg["content"] = reply_text
         messages.append(msg)
 
         evidence = dict(state.get("evidence") or {})
         verdict = "DONE"
         if role == "qa_reviewer":
-            verdict = "QA_FAIL" if "QA_FAIL" in reply_text.upper() else "QA_PASS"
+            needs_prev = bool((state.get("work_order") or {}).get("needs_preview") or evidence.get("needs_preview"))
+            if had_xml_tool_leak:
+                verdict = "QA_FAIL"
+                reply_text = "QA_FAIL: QA reviewer emitted malformed XML tool-call text instead of completing verification."
+                msg["content"] = reply_text
+            elif needs_prev and not evidence.get("preview_url"):
+                verdict = "QA_FAIL"
+                reply_text = "QA_FAIL: Live preview was required but preview_url is missing."
+                msg["content"] = reply_text
+            elif "QA_FAIL" in reply_text.upper():
+                verdict = "QA_FAIL"
+            elif "QA_PASS" in reply_text.upper():
+                verdict = "QA_PASS"
+            else:
+                verdict = "QA_FAIL"
+                reply_text = f"QA_FAIL: QA did not emit explicit QA_PASS. Summary: {reply_text[:300]}"
             evidence["qa_verdict"] = verdict
             if task_id and hasattr(deps.store, "update_task_status"):
                 await deps.store.update_task_status(task_id, "running", evidence_patch={"qa_verdict": verdict})
@@ -641,8 +675,10 @@ def make_worker_node(deps, role: str):
             if verdict == "QA_FAIL":
                 bounces = int(state.get("qa_bounces", 0)) + 1
                 updates["qa_bounces"] = bounces
-                updates["next_role"] = "pm_supervisor" if bounces > getattr(deps.settings, "max_qa_bounces", 2) else "coder"
-                updates["stage"] = "coding" if updates["next_role"] == "coder" else "blocked"
+                needs_prev = bool((state.get("work_order") or {}).get("needs_preview") or evidence.get("needs_preview"))
+                retry_target = "devops_deployer" if (needs_prev and not evidence.get("preview_url")) else "coder"
+                updates["next_role"] = "pm_supervisor" if bounces > getattr(deps.settings, "max_qa_bounces", 2) else retry_target
+                updates["stage"] = ("deploying" if retry_target == "devops_deployer" else "coding") if updates["next_role"] != "pm_supervisor" else "blocked"
             else:
                 updates["next_role"] = "pm_supervisor"
         else:

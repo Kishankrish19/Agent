@@ -206,7 +206,7 @@ async def test_live_hierarchy_and_pgvector() -> None:
                     "project_title": "Calculator Demo",
                     "manager_brief": "Build static HTML calculator inside workspaces/calc-demo.",
                     "acceptance_criteria": ["index.html works", "QA passes"],
-                    "needs_preview": True,
+                    "needs_preview": False,
                     "use_github_pr": False,
                 })}}]})
             if "CEO reviewing completed work" in sys_txt:
@@ -281,7 +281,7 @@ async def test_live_hierarchy_and_pgvector() -> None:
         ok("find_recent_similar_task detects duplicate by title overlap", sim_title is not None and sim_title["id"] == dup_tid, str(sim_title))
         upd = await store.update_task_details(
             uid, dup_tid, title="Single HTML Indian calendar", repo_path="indian-cal",
-            instructions="Keep it simple in one file", status="queued",
+            instructions="Keep it simple in one file", status="queued", reset_to_intake=True,
         )
         ok("update_task_details modifies in place and clears blocker", upd is not None and upd["title"] == "Single HTML Indian calendar" and not upd["blocker_reason"] and (upd["meta_json"] or {}).get("boss_instructions") == "Keep it simple in one file", str(upd))
         await store.update_task_status(dup_tid, "blocked", blocker_reason="hit cap")

@@ -72,7 +72,7 @@ class LLM:
         model_code: str = "auto:smart",
         model_review: str = "auto:smart",
         model_reliable: str = "auto:reliable",
-        timeout: float = 35.0,
+        timeout: float = 22.0,
         voice_timeout: float = 8.0,
         retries_per_tier: int = 1,
         backoff_base_sec: float = 0.5,

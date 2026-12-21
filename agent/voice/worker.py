@@ -80,7 +80,8 @@ VOICE_SYSTEM_PROMPT = (
     "6. When checking status, reports, links, or preferences, call list_active_tasks, get_task_status, search_knowledge, or list_projects_and_previews first.\n"
     "7. When the Boss states a preference or small fact to remember (e.g. 'call me Boss'), call save_pa_note.\n"
     "8. NEVER claim an action succeeded unless the tool returned ok=true.\n"
-    "9. Stay strictly focused on the Boss's company and active tasks; if a speech transcript looks garbled or off-topic mid-call, politely ask them to repeat rather than answering random trivia."
+    "9. Stay strictly focused on the Boss's company and active tasks; if a speech transcript looks garbled or off-topic mid-call, politely ask them to repeat rather than answering random trivia.\n"
+    "10. On an OUTBOUND call (when ACTIVE OUTBOUND CALL CONTEXT is present), NEVER open with 'How can I assist you?' or 'What can I do for you?'. Immediately tell the Boss the exact call reason, task, and update/blocker summary first, then ask how they want to proceed."
 )
 
 FILLER_TEXTS: dict[str, str] = {
@@ -444,12 +445,13 @@ class CallSession:
             sys_content = VOICE_SYSTEM_PROMPT
             if self._call_reason and self._call_reason != "user_call":
                 sys_content += (
-                    "\n\nACTIVE OUTBOUND CALL CONTEXT (YOU called the Boss!):\n"
+                    "\n\nACTIVE OUTBOUND CALL CONTEXT (YOU called the Boss to deliver this update!):\n"
                     f"- Reason: {self._call_reason}\n"
                     f"- Task ID: {self._call_task_id or 'none'}\n"
                     f"- Summary: {self._call_summary or self._greeting_text}\n"
-                    "If the Boss asks 'what is it?', 'why did you call?', or sends a garbled STT transcript, "
-                    "immediately restate this exact reason and offer to check/resume/cancel that task."
+                    "CRITICAL: NEVER ask 'How can I assist you?' or 'How can I help?'. "
+                    "Even if the Boss only says 'hello', 'hi', 'yes', or 'what is it?', your VERY FIRST sentence "
+                    "MUST state this exact reason and summary, and offer to check, resume, or cancel the task."
                 )
             if assembled.context_text:
                 sys_content += "\n\nShared context:\n" + assembled.context_text
@@ -968,6 +970,30 @@ class CallSession:
             if isinstance(msg, CallHangupIn):
                 self._done.set()
 
+    async def _persist_greeting_once(self, epoch: int) -> None:
+        if not self._greeting_text or self._greeting_saved:
+            return
+        self._greeting_saved = True
+        try:
+            sess = await self.store.load_session(self.user_id, self.session_id) or self.store.empty_state()
+            msgs = list(sess.get("messages") or [])
+            msgs.append({"role": "assistant", "content": self._greeting_text})
+            sess["messages"] = msgs
+            await self.store.save_session(self.user_id, self.session_id, sess)
+            await self.hot_state.append_turn(self.call_id, {"role": "assistant", "turn_epoch": epoch, "text": self._greeting_text})
+            await self.store.append_message(
+                session_id=self.session_id,
+                user_id=self.user_id,
+                call_id=self.call_id,
+                turn_epoch=epoch,
+                role="assistant",
+                speaker="voice_concierge",
+                content=self._greeting_text,
+                trace_id=current_trace_id(),
+            )
+        except Exception as exc:
+            log.warning("Failed to persist greeting message: %s", type(exc).__name__)
+
     async def _play_greeting(self) -> None:
         from livekit import rtc
 
@@ -977,28 +1003,8 @@ class CallSession:
             self._greeting_frames, self._greeting_stats = await loop.run_in_executor(
                 None, self.tts.synthesize_frames, self._greeting_text
             )
-        # Persist outbound/inbound greeting into session memory so follow-up turns know why PA called.
-        if self._greeting_text and not self._greeting_saved:
-            self._greeting_saved = True
-            try:
-                sess = await self.store.load_session(self.user_id, self.session_id) or self.store.empty_state()
-                msgs = list(sess.get("messages") or [])
-                msgs.append({"role": "assistant", "content": self._greeting_text})
-                sess["messages"] = msgs
-                await self.store.save_session(self.user_id, self.session_id, sess)
-                await self.hot_state.append_turn(self.call_id, {"role": "assistant", "turn_epoch": epoch, "text": self._greeting_text})
-                await self.store.append_message(
-                    session_id=self.session_id,
-                    user_id=self.user_id,
-                    call_id=self.call_id,
-                    turn_epoch=epoch,
-                    role="assistant",
-                    speaker="voice_concierge",
-                    content=self._greeting_text,
-                    trace_id=current_trace_id(),
-                )
-            except Exception as exc:
-                log.warning("Failed to persist greeting message: %s", type(exc).__name__)
+        if not self._greeting_saved and self._greeting_text:
+            await self._persist_greeting_once(epoch)
         self._active_epoch = epoch
         self._active_chunk_id = 1
         self._active_intended_text = self._greeting_text
@@ -1046,6 +1052,16 @@ class CallSession:
         def _on_disc(_reason=None):
             self._done.set()
 
+        @room.on("participant_connected")
+        def _on_part_conn(_participant):
+            # Play outbound greeting automatically when the Boss's phone connects (don't block solely on call.accepted).
+            if self._greeting_text and not self._greeting_played and self._call_reason != "user_call":
+                self._greeting_played = True
+                async def _auto_greet():
+                    await asyncio.sleep(0.5)
+                    await self._play_greeting()
+                self._turn_task = asyncio.create_task(_auto_greet())
+
         @room.on("participant_disconnected")
         def _on_part_disc(_participant):
             if len(room.remote_participants) == 0:
@@ -1071,6 +1087,13 @@ class CallSession:
         # Never regress answered/declined/timeout/ended back to joined.
         await self.hot_state.transition_call_state(self.call_id, ("ringing",), "joined")
         await self.hot_state.set_call_state(self.call_id, {"worker_joined": "1", "room": self.room_name})
+        # If this is an outbound call, persist greeting immediately and auto-play if participant is already in room.
+        if self._greeting_text and self._call_reason != "user_call":
+            epoch0 = await self.hot_state.get_turn_epoch(self.call_id)
+            await self._persist_greeting_once(epoch0)
+            if len(room.remote_participants) > 0 and not self._greeting_played:
+                self._greeting_played = True
+                self._turn_task = asyncio.create_task(self._play_greeting())
         log.info("Joined LiveKit room=%s call_id=%s", self.room_name, self.call_id)
         try:
             await self._done.wait()

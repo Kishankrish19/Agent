@@ -32,6 +32,8 @@ Respond ONLY with a single JSON object (no markdown fences):
 Rules:
 - Never claim work is done unless tool results, preview health (if requested), and qa_reviewer confirm it.
 - Preferred pipeline for app builds: architect -> coder -> devops_deployer -> qa_reviewer -> ceo.
+- Filesystem paths are relative to the workspace root (e.g. '<repo_slug>/index.html', NEVER 'workspaces/').
+- If needs_preview is true and evidence has no preview_url, route to devops_deployer (never ceo).
 - If a child task is already done with evidence, advance to the next stage; send "ceo" once QA_PASS is confirmed.
 - If QA failed more than twice or credentials/decisions are missing, return next="blocked".
 """

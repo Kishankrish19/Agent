@@ -121,7 +121,34 @@ async def _process_task(graph, store: PostgresStore, hot_state: HotState | None,
                 "events": [],
                 "trace_id": tid,
             }
-            result = await graph.ainvoke(initial_state, config=config)
+            try:
+                result = await graph.ainvoke(initial_state, config=config)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {str(exc)[:320]}"
+                log.exception("Graph execution failed for task %s", task_id)
+                await store.update_task_status(
+                    task_id,
+                    "blocked",
+                    owner_role=start_role,
+                    stage="blocked",
+                    blocker_reason=f"Execution error: {err_msg}",
+                )
+                await store.add_task_event(
+                    task_id, "blocked", start_role, {"error": err_msg}, trace_id=tid,
+                )
+                if hot_state is not None:
+                    from types import SimpleNamespace
+                    await emit_callback_with_dedupe(
+                        SimpleNamespace(hot_state=hot_state),
+                        user_id=user_id,
+                        task_id=task_id,
+                        reason="blocker",
+                        urgency="high",
+                        summary=f"Task {task['title']} hit an error: {err_msg[:180]}",
+                    )
+                return
 
         # Check whether the run paused at an HITL interrupt().
         after = await graph.aget_state(config)

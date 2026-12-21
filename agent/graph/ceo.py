@@ -212,7 +212,13 @@ def make_ceo_node(deps):
                     "last_model_routed": res.routed_via or res.model_requested,
                 }
 
-            if decision == "needs_boss":
+            if decision == "needs_boss" or (
+                bool((state.get("work_order") or {}).get("needs_preview") or evidence.get("needs_preview"))
+                and not preview_url
+            ):
+                if not preview_url and decision != "needs_boss":
+                    reason = "Live preview was required, but preview deployment did not produce a healthy URL."
+                    boss_summary = f"Task paused before sign-off: {reason}"
                 if task_id and hasattr(deps.store, "update_task_status"):
                     await deps.store.update_task_status(
                         task_id, "blocked", owner_role="ceo", stage="blocked", blocker_reason=reason, evidence_patch=evidence

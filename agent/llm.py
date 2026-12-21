@@ -42,11 +42,12 @@ class LLMResult:
 def _dedupe_chain(models: list[str]) -> tuple[str, ...]:
     seen: set[str] = set()
     out: list[str] = []
-    for m in models:
-        m = (m or "").strip()
-        if m and m not in seen:
-            seen.add(m)
-            out.append(m)
+    for entry in models:
+        for m in (entry or "").split(","):
+            m = m.strip()
+            if m and m not in seen:
+                seen.add(m)
+                out.append(m)
     return tuple(out) or ("auto:balanced",)
 
 

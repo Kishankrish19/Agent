@@ -19,6 +19,7 @@ from ..loop import AUTH_FAILED_MARKER, MAX_TOOL_RESULT_CHARS, answer_call, unans
 from ..memory import estimate_tokens, truncate_to_tokens
 from ..observability import current_trace_id, redact_dict
 from ..reports import record_work_report
+from .pipeline import run_coder_fast_path, run_devops_deterministic, run_qa_deterministic_and_review
 from .supervisor import emit_callback_with_dedupe
 
 log = logging.getLogger("agent.graph.workers")
@@ -522,6 +523,21 @@ def make_worker_node(deps, role: str):
                 "events": events,
             }
 
+        # Fast deterministic LangGraph pipeline for structured Work Orders (avoids fragile ReAct loops).
+        if not pending and state.get("work_order"):
+            if role == "coder":
+                fast_out = await run_coder_fast_path(deps, state)
+                if fast_out is not None:
+                    return fast_out
+            elif role == "devops_deployer":
+                fast_out = await run_devops_deterministic(deps, state)
+                if fast_out is not None:
+                    return fast_out
+            elif role == "qa_reviewer":
+                fast_out = await run_qa_deterministic_and_review(deps, state)
+                if fast_out is not None:
+                    return fast_out
+
         # 2. No unanswered tool call -> invoke role-scoped LLM once with compact higher->lower brief.
         role_calls = dict(state.get("role_tool_calls") or {})
         used_calls = int(role_calls.get(role, 0))
@@ -664,6 +680,9 @@ def make_worker_node(deps, role: str):
         }
         if role == "voice_concierge":
             updates["next_role"] = "done"
+        elif role == "architect" and state.get("work_order"):
+            updates["next_role"] = "coder"
+            updates["stage"] = "coding"
         elif role == "coder":
             needs_prev = bool((state.get("work_order") or {}).get("needs_preview"))
             updates["next_role"] = "devops_deployer" if (needs_prev and not evidence.get("preview_url")) else "qa_reviewer"

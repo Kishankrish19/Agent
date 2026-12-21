@@ -347,9 +347,19 @@ def test_outbound_greeting_and_entry_router() -> None:
 
     try:
         from agent.graph.builder import _entry_router
+        from agent.graph.pipeline import extract_file_bundle, validate_html
     except ImportError as exc:
-        print(f"SKIP builder _entry_router test ({exc})")
+        print(f"SKIP builder/pipeline direct import tests ({exc})")
         return
+
+    b_files, b_sum = extract_file_bundle('```json\n{"files":[{"path":"workspaces/demo/index.html","content":"<!DOCTYPE html><html><head><style>body{}</style></head><body><h1>Hi</h1></body></html>"}],"summary":"ok"}\n```', "demo")
+    ok("pipeline extracts and strips workspaces prefix", len(b_files) == 1 and b_files[0]["path"] == "index.html" and b_sum == "ok", str(b_files))
+    b_bad, _ = extract_file_bundle('{"files":[{"path":"../.env","content":"SECRET=1"}]}', "demo")
+    ok("pipeline rejects traversal and .env files", len(b_bad) == 0, str(b_bad))
+    ok_h, _ = validate_html("<!DOCTYPE html><html><head><title>X</title><style>body{color:#fff}</style></head><body><h1>Hello World 3D</h1></body></html>")
+    ok("validate_html accepts complete HTML", ok_h)
+    bad_h, bad_iss = validate_html("<!DOCTYPE html><html><head><style>body{color:#fff")
+    ok("validate_html rejects truncated HTML", not bad_h and len(bad_iss) >= 1, str(bad_iss))
     ok("entry router sends voice to concierge", _entry_router({"channel": "voice", "active_role": "coder"}) == "voice_concierge")
     ok("entry router resumes coder directly", _entry_router({"channel": "task_queue", "active_role": "coder"}) == "coder")
     ok("entry router resumes ceo directly", _entry_router({"channel": "task_queue", "active_role": "ceo"}) == "ceo")
